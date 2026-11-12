@@ -5,8 +5,8 @@ import { Avatar } from '../components/admin/Avatar';
 import { ProviderVerificationProfile } from '../components/admin/ProviderVerificationProfile';
 
 const configuration: Record<ProviderDirectoryRole, { title: string; description: string }> = {
-  'onsite-mechanic': { title: 'Onsite Mechanics', description: 'Published onsite mechanic providers and their service areas.' },
-  'shop-owner': { title: 'Auto Shops', description: 'Published auto shop providers and their service areas.' },
+  'onsite-mechanic': { title: 'Independent Mechanics', description: 'Published Independent Mechanic providers and their service areas.' },
+  'shop-owner': { title: 'Repair Shops', description: 'Published Repair Shop providers and their service areas.' },
   'towing-company': { title: 'Towing Companies', description: 'Published towing providers and their service areas.' },
   homegarage: { title: 'Home Garage', description: 'Published Home Garage parking providers and their spaces.' },
   owner: { title: 'Vehicle Owners', description: 'Vehicle owner accounts and their submitted profile details.' },

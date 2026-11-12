@@ -3,7 +3,7 @@ import { CarFront, RefreshCw, Search } from 'lucide-react';
 import { Avatar } from '../components/admin/Avatar';
 import { ProviderVerificationProfile } from '../components/admin/ProviderVerificationProfile';
 import { auth, getDb } from '../lib/firebase';
-import { hasAdminClaim } from '../lib/authorization';
+import { hasAdminAccess } from '../lib/authorization';
 import { bookingError, updateProviderAccountStatus, type ProviderListing } from '../services/bookings';
 
 interface HomeGarageProvider {
@@ -20,7 +20,7 @@ interface HomeGarageProvider {
 
 async function loadHomeGarages(): Promise<HomeGarageProvider[]> {
   const user = auth?.currentUser;
-  if (!user || !hasAdminClaim((await user.getIdTokenResult()).claims) || auth?.currentUser?.uid !== user.uid) {
+  if (!user || !(await hasAdminAccess(user)) || auth?.currentUser?.uid !== user.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
 

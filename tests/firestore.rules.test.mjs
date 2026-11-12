@@ -21,8 +21,8 @@ async function assertDeniedWithoutExpressionLimit(action, label) {
   assert.match(String(failure), /PERMISSION_DENIED|permission-denied/, `${label} did not fail with a Firestore permission denial`);
 }
 
-async function decide(db, uid, state, { withListing = false, extra = {} } = {}) {
-  const path = paths[uid];
+async function decide(db, uid, state, { withListing = false, extra = {}, privateShop = false } = {}) {
+  const path = privateShop ? `users/${uid}/shopVerification/profile` : paths[uid];
   const role = roles[uid];
   const notificationId = `review-${uid}-${state}`;
   const reason = state === 'REJECTED' ? 'Certificate is unreadable.' : '';
@@ -33,9 +33,17 @@ async function decide(db, uid, state, { withListing = false, extra = {} } = {}) 
     reviewedBy: 'admin-user',
     rejectionReason: reason,
     lastStatusNotificationId: notificationId,
-    ...(uid === 's' ? { verified: state === 'VERIFIED' } : {}),
+    ...(uid === 's' && !privateShop ? { verified: state === 'VERIFIED' } : {}),
     ...extra,
   });
+  if (privateShop) {
+    const shopRef = doc(db, 'providers', uid);
+    const shop = await getDoc(shopRef);
+    if (shop.exists()) batch.update(shopRef, {
+      verificationStatus: state, reviewedAt: serverTimestamp(), reviewedBy: 'admin-user',
+      rejectionReason: reason, lastStatusNotificationId: notificationId, verified: state === 'VERIFIED',
+    });
+  }
   batch.set(doc(db, 'users', uid, 'accountStatusNotifications', notificationId), {
     notificationId, providerId: uid, providerRole: role, status: state,
     title: state === 'VERIFIED' ? 'Provider verified' : 'Verification rejected',
@@ -75,6 +83,74 @@ beforeEach(async () => {
   });
 });
 after(async () => { await env?.cleanup(); });
+
+test('contact-profile: owner-only creation, reads and updates never grant administrator access', async () => {
+  const own = env.authenticatedContext('contact-staff').firestore();
+  const other = env.authenticatedContext('other-contact').firestore();
+  const guest = env.unauthenticatedContext().firestore();
+  const payload = { uid: 'contact-staff', contactPhone: '+639171234567', contactPhoneVerified: false };
+  await assertDeniedWithoutExpressionLimit(() => setDoc(doc(other, 'users/contact-staff'), payload), 'another user cannot create contact profile');
+  await assertFails(setDoc(doc(guest, 'users/contact-staff'), payload));
+  await assertSucceeds(setDoc(doc(own, 'users/contact-staff'), payload));
+  assert.deepEqual((await getDoc(doc(own, 'users/contact-staff'))).data(), payload);
+  await assertFails(getDoc(doc(other, 'users/contact-staff')));
+  await assertFails(getDoc(doc(guest, 'users/contact-staff')));
+  await assertFails(updateDoc(doc(other, 'users/contact-staff'), { contactPhone: '+639181234567' }));
+  await assertSucceeds(updateDoc(doc(own, 'users/contact-staff'), { contactPhone: '+639181234567' }));
+  await assertFails(getDocs(collection(own, 'users')));
+  await assertFails(setDoc(doc(own, 'adminStaffAccess/contact-staff'), { status: 'active' }));
+  await assertFails(updateDoc(doc(own, 'users/contact-staff'), { role: 'admin' }));
+  await assertFails(updateDoc(doc(own, 'users/contact-staff'), { role: 'owner' }));
+  await assertFails(updateDoc(doc(own, 'users/contact-staff'), { admin: true }));
+  assert.equal((await getDoc(doc(own, 'users/contact-staff'))).data().role, undefined);
+});
+
+test('contact-profile: invalid numbers, verification claims and extra contact-only fields are denied', async () => {
+  const own = env.authenticatedContext('contact-staff').firestore();
+  const ref = doc(own, 'users/contact-staff');
+  const base = { uid: 'contact-staff', contactPhone: '+639171234567', contactPhoneVerified: false };
+  for (const number of ['', '09171234567', '+63 9171234567', '+0123456789', '+123', '+1234567890123456', 123]) {
+    await assertDeniedWithoutExpressionLimit(() => setDoc(ref, { ...base, contactPhone: number }), 'invalid contact number');
+  }
+  for (const extra of [{ contactPhoneVerified: true }, { contactPhoneVerified: 'false' }, { admin: true }, { role: 'admin' }, { accountStatus: 'active' }, { subscription: { status: 'active' } }]) {
+    await assertDeniedWithoutExpressionLimit(() => setDoc(ref, { ...base, ...extra }), 'contact-only profile cannot add privileges');
+  }
+  await assertSucceeds(setDoc(ref, base));
+  await assertFails(updateDoc(ref, { contactPhoneVerified: true }));
+  await assertFails(updateDoc(ref, { contactPhone: 'invalid' }));
+  await assertFails(updateDoc(ref, { contactPhone: '+639181234567', accountStatus: 'active' }));
+});
+
+test('contact-profile: existing mobile registration payloads and profile fields remain supported', async () => {
+  for (const role of ['owner', 'onsite-mechanic', 'shop-owner', 'towing-company', 'homegarage']) {
+    const uid = `contact-mobile-${role}`;
+    const db = env.authenticatedContext(uid).firestore();
+    const ref = doc(db, 'users', uid);
+    const payload = { uid, email: `${uid}@example.com`, displayName: 'Mobile User', role, createdAt: Timestamp.fromMillis(1000) };
+    await assertSucceeds(setDoc(ref, payload));
+    await assertSucceeds(updateDoc(ref, { contactPhone: '+639171234567', contactPhoneVerified: false }));
+    const saved = (await getDoc(ref)).data();
+    for (const [key, value] of Object.entries(payload)) assert.deepEqual(saved[key], value);
+    await assertSucceeds(updateDoc(ref, { displayName: 'Updated Name' }));
+    await assertSucceeds(updateDoc(ref, { displayName: 'Updated Again', contactPhone: '+639181234567' }));
+    for (const extra of [{ role: 'admin' }, { accountStatus: 'active' }, { accountStatusUpdatedBy: uid }, { subscription: { status: 'active' } }, { contactPhoneVerified: true }]) {
+      await assertDeniedWithoutExpressionLimit(() => updateDoc(ref, { contactPhone: '+639191234567', ...extra }), 'contact update cannot change protected fields');
+    }
+  }
+});
+
+test('contact-profile: claim and approved-staff administrator access remain unchanged', async () => {
+  await env.withSecurityRulesDisabled(async context => {
+    await setDoc(doc(context.firestore(), 'adminStaffAccess/contact-approved'), { status: 'active' });
+  });
+  const staff = env.authenticatedContext('contact-approved').firestore();
+  const claimed = env.authenticatedContext('contact-claimed', { admin: true }).firestore();
+  for (const [db, uid] of [[staff, 'contact-approved'], [claimed, 'contact-claimed']]) {
+    await assertSucceeds(setDoc(doc(db, 'users', uid), { uid, contactPhone: '+639171234567', contactPhoneVerified: false }));
+    await assertSucceeds(getDocs(collection(db, 'users')));
+    await assertSucceeds(getDocs(query(collectionGroup(db, 'providerProfile'), where('verificationStatus', '==', 'PENDING'))));
+  }
+});
 
 test('admins can query each pending verification group and shops; ordinary users cannot', async () => {
   const db = admin();
@@ -210,6 +286,16 @@ test('admins can approve/reject all provider roles and vehicle owners with histo
     assert.ok(data.lastStatusNotificationId);
     assert.equal((await getDoc(doc(admin(), 'providerVerificationHistory', `review-${uid}-${state}`))).exists(), true);
   }
+});
+
+test('shop-rejection-reproduction: pending private submission without a provider document can be rejected', async () => {
+  await env.withSecurityRulesDisabled(context => deleteDoc(doc(context.firestore(), 'providers/s')));
+  await assertSucceeds(decide(admin(), 's', 'REJECTED', { privateShop: true }));
+});
+
+test('shop-rejection-reproduction: pending private submission can be rejected when its provider was previously verified', async () => {
+  await env.withSecurityRulesDisabled(context => updateDoc(doc(context.firestore(), 'providers/s'), { verified: true, verificationStatus: 'VERIFIED' }));
+  await assertSucceeds(decide(admin(), 's', 'REJECTED', { privateShop: true }));
 });
 
 test('direct admin profile updates and incomplete review transactions are denied', async () => {

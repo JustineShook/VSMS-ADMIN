@@ -1,6 +1,6 @@
 import type { QueryDocumentSnapshot } from 'firebase/firestore';
 import { auth, getDb } from '../lib/firebase';
-import { hasAdminClaim } from '../lib/authorization';
+import { hasAdminAccess } from '../lib/authorization';
 import { applicationFrom, approvalProblem, sameSubmission } from '../lib/verification';
 import type { Application } from '../types/verification';
 
@@ -9,7 +9,7 @@ async function requireAdmin() {
   const user = auth?.currentUser;
   // Avoid forcing a token-change event on every load: the shared auth provider
   // rechecks the route on token changes. Firebase renews expired tokens here.
-  if (!user || !hasAdminClaim((await user.getIdTokenResult()).claims) || auth?.currentUser?.uid !== user.uid) throw new Error('Administrator access could not be verified. Sign in again.');
+  if (!user || !(await hasAdminAccess(user)) || auth?.currentUser?.uid !== user.uid) throw new Error('Administrator access could not be verified. Sign in again.');
   return user.uid;
 }
 export async function loadApplications(cursors: Cursors = {}) {

@@ -25,8 +25,8 @@ function AdminLayoutContent() {
   const name = user?.displayName || 'VeResc Admin';
   const headerTitle = location.pathname === '/admin/staff' ? 'Admin Staff'
     : location.pathname === '/admin/verification' ? 'User Verification'
-    : location.pathname === '/admin/mechanics' ? 'Onsite Mechanics'
-    : location.pathname === '/admin/auto-shops' ? 'Auto Shops'
+    : location.pathname === '/admin/mechanics' ? 'Independent Mechanics'
+    : location.pathname === '/admin/auto-shops' ? 'Repair Shops'
       : location.pathname === '/admin/towing' ? 'Towing Companies'
         : location.pathname === '/admin/home-garage' ? 'Home Garage'
           : location.pathname === '/admin/vehicle-owners' ? 'Vehicle Owners'
@@ -34,7 +34,9 @@ function AdminLayoutContent() {
             : location.pathname === '/admin/action-review' ? 'Action Review'
             : location.pathname === '/admin/notifications' ? 'Notifications'
               : location.pathname === '/admin/reports' ? 'Reports'
-                : location.pathname === '/admin/complaints' ? 'Complaints' : 'Dashboard';
+                : location.pathname === '/admin/complaints' ? 'Complaints'
+                  : location.pathname === '/admin/settings' ? 'Settings'
+                    : location.pathname === '/admin/profile' ? 'Profile' : 'Dashboard';
   useEffect(() => {
     const breakpoint = window.matchMedia('(min-width: 1024px)');
     const close = () => { if (breakpoint.matches) drawer.current?.close(); };
@@ -76,7 +78,7 @@ function AdminLayoutContent() {
       <div className="relative h-full"><button autoFocus className="admin-icon absolute right-2 top-2 z-10 bg-white" onClick={() => drawer.current?.close()} aria-label="Close navigation"><X size={18} /></button><Sidebar {...sidebarProps} /></div>
     </dialog>
     <div className={collapsed ? 'lg:pl-20' : 'lg:pl-60'}>
-      <Header name={name} email={user?.email || ''} title={headerTitle} unreadCount={notifications.unreadCount} onNotifications={() => navigate('/admin/notifications')} onMenu={() => drawer.current?.showModal()} />
+      <Header title={headerTitle} unreadCount={notifications.unreadCount} onNotifications={() => navigate('/admin/notifications')} onMenu={() => drawer.current?.showModal()} />
       <main id="dashboard-content" tabIndex={-1} className="mx-auto max-w-[1600px] px-4 py-6 sm:px-8 sm:py-7">
         {error && <div role="alert" className="notice mb-5">{error}</div>}
         <Outlet />

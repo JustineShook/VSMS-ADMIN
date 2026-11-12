@@ -1,5 +1,9 @@
 # Authorization foundation
 
+**Current local change (not deployed):** An existing administrator can approve a staff request in Admin Staff. Approval writes an active `adminStaffAccess/{uid}` record and marks the request approved in one batch. The Admin route, service guards, and Firestore rules accept either the existing strict `admin: true` claim or that active record. Revocation removes the record. Approved staff have full current dashboard permissions, including approving other staff. Registration or a legacy `MANUAL_GRANT_RECORDED` request alone grants nothing. Review and deploy the site and matching rules together before use.
+
+The older claim-only workflow below is historical context.
+
 **Current update:** The existing custom claim now authorizes scoped provider review reads/writes through the proposed merged Firestore rules. See [PROVIDER_VERIFICATION.md](PROVIDER_VERIFICATION.md) for the current rules, deployment, and validation. The authentication-only and visual-preview notes below are historical context.
 
 Dashboard preview update: `/admin` now renders a static dashboard instead of the original session confirmation. All operational entries are explicitly labeled fictional mock data. The same custom-claim route guard remains in place; no Firestore reads, writes, or rule changes were added. References below to the original confirmation page describe the authentication-only release.

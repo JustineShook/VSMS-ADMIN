@@ -1,8 +1,18 @@
 import type { Application, ProfileData, ProviderRole } from '../types/verification';
 
 export const roleLabels: Record<ProviderRole, string> = {
-  'onsite-mechanic': 'Onsite mechanic', 'shop-owner': 'Auto shop', 'towing-company': 'Towing company', homegarage: 'Home Garage', owner: 'Vehicle owner',
+  'onsite-mechanic': 'Independent Mechanic', 'shop-owner': 'Repair Shop', 'towing-company': 'Towing company', homegarage: 'Home Garage', owner: 'Vehicle owner',
 };
+/** Display-only names. Never use these labels for stored role/category comparisons. */
+export function formatRoleLabel(value: unknown): string {
+  if (value === 'onsite-mechanic' || value === 'shop-owner') return roleLabels[value];
+  return String(value ?? '');
+}
+export function formatCategoryLabel(value: unknown): string {
+  if (value === 'Onsite Mechanics') return 'Independent Mechanics';
+  if (value === 'Auto Shops') return 'Repair Shops';
+  return String(value ?? '');
+}
 export function field(data: ProfileData, path: string): unknown {
   return path.split('.').reduce<unknown>((value, key) => value && typeof value === 'object' ? (value as ProfileData)[key] : undefined, data);
 }

@@ -1,7 +1,7 @@
 import type { DocumentData, Query, QuerySnapshot } from 'firebase/firestore';
 import { auth, getDb } from '../lib/firebase';
-import { hasAdminClaim } from '../lib/authorization';
-import { applicationFrom, roleLabels } from '../lib/verification';
+import { hasAdminAccess } from '../lib/authorization';
+import { applicationFrom, roleLabels, formatRoleLabel } from '../lib/verification';
 
 export interface AdminNotification {
   id: string;
@@ -21,7 +21,7 @@ export function subscribeAdminNotifications(onChange: (items: AdminNotification[
 
   void (async () => {
     const admin = auth?.currentUser;
-    if (!admin || !hasAdminClaim((await admin.getIdTokenResult()).claims) || auth?.currentUser?.uid !== admin.uid) throw new Error('admin access required');
+    if (!admin || !(await hasAdminAccess(admin)) || auth?.currentUser?.uid !== admin.uid) throw new Error('admin access required');
     const { collection, collectionGroup, limit, onSnapshot, orderBy, query, where } = await import('firebase/firestore');
     const db = await getDb();
     if (stopped) return;
@@ -58,14 +58,14 @@ export function subscribeAdminNotifications(onChange: (items: AdminNotification[
       const createdAt = toDate(data.reviewedAt);
       if (!createdAt) return [];
       const decision = data.decision === 'VERIFIED' ? 'approved' : 'rejected';
-      return [{ id: `decision:${item.id}`, title: `Provider ${decision}`, message: `${String(data.providerName ?? 'Provider')} · ${String(data.role ?? '')}`, createdAt, href: '/admin#provider-verification' }];
+      return [{ id: `decision:${item.id}`, title: `Provider ${decision}`, message: `${String(data.providerName ?? 'Provider')} · ${formatRoleLabel(data.role)}`, createdAt, href: '/admin#provider-verification' }];
     }));
     watch('account-status', query(collection(db, 'providerStatusHistory'), orderBy('changedAt', 'desc'), limit(50)), snapshot => snapshot.docs.flatMap(item => {
       const data = item.data();
       const createdAt = toDate(data.changedAt);
       if (!createdAt) return [];
       const status = data.newStatus === 'suspended' ? 'suspended' : 'restored';
-      return [{ id: `account-status:${item.id}`, title: `Provider account ${status}`, message: `${String(data.providerId ?? '')} · ${String(data.role ?? '')}`, createdAt, href: data.role === 'onsite-mechanic' ? '/admin/mechanics' : data.role === 'shop-owner' ? '/admin/auto-shops' : '/admin/towing' }];
+      return [{ id: `account-status:${item.id}`, title: `Provider account ${status}`, message: `${String(data.providerId ?? '')} · ${formatRoleLabel(data.role)}`, createdAt, href: data.role === 'onsite-mechanic' ? '/admin/mechanics' : data.role === 'shop-owner' ? '/admin/auto-shops' : '/admin/towing' }];
     }));
   })().catch(fail);
 

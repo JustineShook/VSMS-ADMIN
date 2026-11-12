@@ -1,4 +1,8 @@
-import { ShieldCheck } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { DEFAULT_BRAND_COLOR, subscribeBrandColor } from '../services/branding';
+
 export function Brand() {
-  return <a href="/" className="inline-flex items-center gap-3 text-inherit no-underline" aria-label="VeResc Admin home"><span className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#0F52BA] text-white"><ShieldCheck size={26} strokeWidth={1.8} /></span><span className="text-2xl font-bold tracking-tight text-slate-950">VERESC <span className="ml-1 text-sm font-medium tracking-normal text-slate-500">Admin</span></span></a>;
+  const [color, setColor] = useState(DEFAULT_BRAND_COLOR);
+  useEffect(() => subscribeBrandColor(setColor, () => setColor(DEFAULT_BRAND_COLOR)), []);
+  return <a href="/" className="inline-flex items-center gap-0 text-inherit no-underline" aria-label="VeResc home"><span aria-hidden="true" className="h-11 w-11 shrink-0" style={{ backgroundColor: color, maskImage: 'url(/veresc-silver-v.png)', WebkitMaskImage: 'url(/veresc-silver-v.png)', maskSize: 'contain', WebkitMaskSize: 'contain', maskRepeat: 'no-repeat', WebkitMaskRepeat: 'no-repeat', maskPosition: 'center', filter: 'drop-shadow(0 0 2px rgba(255,255,255,.9))' }} /><span className="text-2xl font-bold leading-tight tracking-tight text-white">Ve<span className="text-[#91D5FF]">Resc</span></span></a>;
 }

@@ -1,0 +1,53 @@
+--- deployed/firestore.rules	2026-11-02T10:20:31.958120Z
++++ candidate/firestore.rules
+@@ -1872,18 +1872,49 @@
+         && request.resource.data.updatedAt == request.time;
+     }
+ 
++    function validContactPhone(data) {
++      return data.contactPhone is string
++        && data.contactPhone.matches("^\\+[1-9][0-9]{7,14}$")
++        && data.contactPhoneVerified == false;
++    }
++
+     // General account data remains private to its account owner.
+     match /users/{uid} {
+       allow create: if isDocumentOwner(uid)
+         && request.resource.data.uid == uid
+-        && request.resource.data.role in ["owner", "onsite-mechanic", "shop-owner", "towing-company", "homegarage"];
++        && (!request.resource.data.keys().hasAny([
++              "contactPhone", "contactPhoneVerified"
++            ]) || validContactPhone(request.resource.data))
++        && (
++          request.resource.data.get("role", "") in [
++            "owner", "onsite-mechanic", "shop-owner",
++            "towing-company", "homegarage"
++          ]
++          || (
++            request.resource.data.keys().hasOnly([
++              "uid", "contactPhone", "contactPhoneVerified"
++            ])
++            && validContactPhone(request.resource.data)
++          )
++        );
+       allow get: if isDocumentOwner(uid)
+         || (isAdmin() && resource.data.role in ["onsite-mechanic", "shop-owner", "towing-company", "homegarage", "owner"]);
+       allow list: if isAdmin();
+       allow update: if validAdminAccountStatus(uid);
+       allow update: if isDocumentOwner(uid)
++        && resource.data.uid == uid
++        && request.resource.data.uid == uid
++        && request.resource.data.diff(resource.data).affectedKeys()
++          .hasOnly(["contactPhone", "contactPhoneVerified"])
++        && validContactPhone(request.resource.data);
++      allow update: if isDocumentOwner(uid)
+         && request.resource.data.uid == resource.data.uid
+         && request.resource.data.role == resource.data.role
++        && (
++          !request.resource.data.diff(resource.data).affectedKeys()
++            .hasAny(["contactPhone", "contactPhoneVerified"])
++          || validContactPhone(request.resource.data)
++        )
+         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+           "accountStatus", "accountStatusUpdatedAt", "accountStatusUpdatedBy", "accountStatusNotificationId", "subscription"
+         ]);

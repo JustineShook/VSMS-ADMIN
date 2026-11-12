@@ -108,7 +108,7 @@ export function ReportsPage() {
       <div className="grid gap-4 px-5 pb-5 text-xs leading-5 text-slate-600 md:grid-cols-3">
         <p className="rounded border border-slate-100 p-4">{report.bookings ? `Completion is ${completionRate}% among bookings created in this period, using their current stored status.` : 'Completion rate is unavailable because no bookings were created in this period.'}</p>
         <p className="rounded border border-slate-100 p-4">{largest && largest.value > 0 ? `${largest.label} is a largest booking category with ${largest.value.toLocaleString()} bookings.` : 'No service bookings recorded in this period.'}</p>
-        <p className="rounded border border-slate-100 p-4">Bookings include mechanics, shops, towing, and home garage service requests. Parking sessions are excluded from booking totals by current Admin permissions. Ratings cover reviews submitted in this period, including reviews of older bookings and parking sessions. Active providers are listings with visibility set to active.</p>
+        <p className="rounded border border-slate-100 p-4">Bookings include Independent Mechanics, Repair Shops, towing, and home garage service requests. Parking sessions are excluded from booking totals by current Admin permissions. Ratings cover reviews submitted in this period, including reviews of older bookings and parking sessions. Active providers are listings with visibility set to active.</p>
       </div>
     </section>
     </>}

@@ -2,11 +2,13 @@ import { useEffect, useMemo, useState } from 'react';
 import { Clock3, Search, ShieldAlert, X } from 'lucide-react';
 import { subscribeToComplaints, updateComplaintReview } from '../services/complaints';
 import type { Complaint, ComplaintStatus } from '../types/complaint';
+import { BookingDetails } from '../components/admin/BookingDetails';
+import type { RecentBooking } from '../services/bookings';
 
 type Tab = 'All' | ComplaintStatus;
 const tabs: Tab[] = ['All', 'Pending', 'Under Review', 'Resolved', 'Dismissed'];
 const services: Record<Complaint['bookingType'], string> = {
-  'onsite-mechanic': 'Onsite Mechanic', 'towing-company': 'Towing', 'shop-owner': 'Auto Shop', homegarage: 'Home Garage',
+  'onsite-mechanic': 'Independent Mechanic', 'towing-company': 'Towing', 'shop-owner': 'Repair Shop', homegarage: 'Home Garage',
 };
 function displayDate(value?: { toDate: () => Date }) {
   return value ? value.toDate().toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '—';
@@ -23,6 +25,7 @@ export function ComplaintsPage() {
   const [tab, setTab] = useState<Tab>('All');
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Complaint | null>(null);
+  const [bookingForDetails, setBookingForDetails] = useState<RecentBooking | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   useEffect(() => {
@@ -50,11 +53,20 @@ export function ComplaintsPage() {
       {loading ? <div className="px-5 py-14 text-center text-sm text-slate-500">Loading reports…</div> : visible.length === 0 ? <div className="px-5 py-14 text-center"><div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-slate-50 text-slate-400"><Search size={18} /></div><h3 className="mt-3 text-sm font-semibold text-slate-700">No complaints found</h3><p className="mt-1 text-xs text-slate-500">Try another status tab or search term.</p></div> : <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Complaints list"><table className="admin-table min-w-[1120px]"><thead><tr>{['Booking reference', 'Service type', 'Reporter', 'Reported user', 'Category', 'Date', 'Status', ''].map((label, index) => <th scope="col" key={`${label}-${index}`}>{label}</th>)}</tr></thead><tbody>{visible.map(item => <tr key={item.id}><td><button type="button" className="font-mono font-medium text-brand underline decoration-transparent underline-offset-2 hover:decoration-current" onClick={() => setSelected(item)}>{item.bookingReference}</button><span className="mt-1 block text-[9px] text-slate-400">{item.id}</span></td><td>{services[item.bookingType]}</td><td><span className="block font-medium text-slate-700">{item.reporterName}</span><span className="text-[10px] text-slate-400">{item.reporterType}</span></td><td><span className="block font-medium text-slate-700">{item.reportedUserName}</span><span className="text-[10px] text-slate-400">{item.reporterType === 'Provider' ? 'Vehicle Owner' : 'Provider'}</span></td><td>{item.category}</td><td>{displayDate(item.createdAt)}</td><td><span className={`rounded px-2 py-1 text-[10px] font-medium ${statusStyle(item.status)}`}>{item.status}</span></td><td><button type="button" className="secondary whitespace-nowrap" onClick={() => setSelected(item)}>View Details</button></td></tr>)}</tbody></table></div>}
       <div className="border-t border-slate-100 px-5 py-3 text-[10px] text-slate-400">{visible.length} of {counts[tab]} live reports · Reviews are saved to Firestore.</div>
     </section>
-    {selected && <ComplaintDetails complaint={selected} onClose={() => setSelected(null)} onSaved={item => { setItems(current => current.map(row => row.id === item.id ? item : row)); setSelected(item); }} />}
+    {selected && <ComplaintDetails complaint={selected} onClose={() => setSelected(null)} onViewBooking={() => setBookingForDetails({
+      id: selected.bookingId,
+      customer: selected.reporterType === 'Vehicle Owner' ? selected.reporterName : selected.reportedUserName,
+      provider: selected.reporterType === 'Provider' ? selected.reporterName : selected.reportedUserName,
+      service: services[selected.bookingType],
+      category: selected.bookingType,
+      status: 'unknown',
+      createdAt: null,
+    })} onSaved={item => { setItems(current => current.map(row => row.id === item.id ? item : row)); setSelected(item); }} />}
+    {bookingForDetails && <BookingDetails key={bookingForDetails.id} booking={bookingForDetails} onClose={() => setBookingForDetails(null)} />}
   </div>;
 }
 
-function ComplaintDetails({ complaint, onClose, onSaved }: { complaint: Complaint; onClose: () => void; onSaved: (item: Complaint) => void }) {
+function ComplaintDetails({ complaint, onClose, onViewBooking, onSaved }: { complaint: Complaint; onClose: () => void; onViewBooking: () => void; onSaved: (item: Complaint) => void }) {
   const [mode, setMode] = useState<ComplaintStatus | null>(null);
   const [note, setNote] = useState(complaint.adminNote || '');
   const [saving, setSaving] = useState(false);
@@ -72,6 +84,7 @@ function ComplaintDetails({ complaint, onClose, onSaved }: { complaint: Complain
   return <dialog open aria-labelledby="complaint-title" className="fixed inset-0 z-50 m-auto max-h-[92dvh] w-[calc(100%_-_1.5rem)] max-w-[820px] overflow-y-auto rounded-lg border border-slate-200 bg-white p-0 text-slate-800 shadow-xl backdrop:bg-slate-900/40">
     <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-slate-200 bg-white p-5"><div><div className="flex flex-wrap items-center gap-2"><h2 id="complaint-title" className="text-lg font-semibold">Complaint {complaint.id}</h2><span className={`rounded px-2 py-1 text-[10px] font-medium ${statusStyle(complaint.status)}`}>{complaint.status}</span></div><p className="mt-1 text-xs text-slate-500">{complaint.bookingReference} · {services[complaint.bookingType]} · {displayDate(complaint.createdAt)}</p></div><button type="button" className="admin-icon" onClick={onClose} aria-label="Close complaint details"><X size={19} /></button></div>
     <div className="space-y-5 p-5"><section><h3 className="mb-2 text-sm font-semibold">Report explanation</h3><p className="rounded-md bg-slate-50 p-4 text-sm leading-6 text-slate-700">{complaint.explanation}</p></section><section className="grid gap-4 sm:grid-cols-2"><Info title="Reporter" name={complaint.reporterName} detail={complaint.reporterType} /><Info title="Reported user" name={complaint.reportedUserName} detail={complaint.reporterType === 'Provider' ? 'Vehicle Owner' : 'Provider'} /><Info title="Related booking" name={complaint.bookingReference} detail={`${services[complaint.bookingType]} · ${complaint.bookingStatusAtSubmission}`} /><Info title="Category" name={complaint.category} detail={`Submitted ${displayDate(complaint.createdAt)}`} /></section><section><h3 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Clock3 size={15} className="text-slate-400" />Admin note</h3><textarea className="field min-h-24" value={note} onChange={event => setNote(event.target.value)} maxLength={2000} placeholder="Required when resolving or dismissing a report." /></section>{error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+      <div className="flex justify-start"><button type="button" className="secondary" onClick={onViewBooking} disabled={!complaint.bookingId}>View booking details</button></div>
       {!mode && <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">{complaint.status === 'Pending' && <button type="button" className="primary" disabled={saving} onClick={() => void save('Under Review')}>Start Review</button>}{complaint.status === 'Under Review' && <><button type="button" className="secondary" onClick={() => setMode('Dismissed')}>Dismiss</button><button type="button" className="primary" onClick={() => setMode('Resolved')}>Resolve</button></>}</div>}
       {mode && <div className="flex justify-end gap-2 border-t border-slate-100 pt-4"><button type="button" className="secondary" onClick={() => setMode(null)}>Cancel</button><button type="button" className="primary" disabled={saving || !note.trim()} onClick={() => void save(mode)}>{saving ? 'Saving…' : `Confirm ${mode}`}</button></div>}
     </div>

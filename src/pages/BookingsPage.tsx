@@ -14,8 +14,8 @@ const statusOptions: { value: BookingStatus | 'all'; label: string }[] = [
 ];
 const categoryOptions = [
   { value: 'all', label: 'All categories' },
-  { value: 'onsite-mechanic', label: 'Onsite Mechanics' },
-  { value: 'shop-owner', label: 'Auto Shops' },
+  { value: 'onsite-mechanic', label: 'Independent Mechanics' },
+  { value: 'shop-owner', label: 'Repair Shops' },
   { value: 'towing-company', label: 'Towing' },
 ] as const;
 function dateLabel(date: Date | null): string { return date ? date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'Not recorded'; }

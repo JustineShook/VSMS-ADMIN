@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { onIdTokenChanged, type User } from 'firebase/auth';
 import { auth } from '../lib/firebase';
-import { hasAdminClaim } from '../lib/authorization';
+import { hasAdminAccess } from '../lib/authorization';
 import { AuthContext } from '../hooks/useAuth';
 import type { AuthState } from '../types/auth';
 
@@ -11,11 +11,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const resolveAccess = useCallback(async (user: User | null, force = false) => {
     const current = ++generation.current;
     if (!user) { setState({ user: null, status: 'signed-out', error: null }); return; }
-    setState({ user, status: 'loading', error: null });
+    // Keep an already-authorized account mounted during same-user token refreshes.
+    setState(previous => previous.user?.uid === user.uid && previous.status === 'admin'
+      ? { ...previous, user }
+      : { user, status: 'loading', error: null });
     try {
       const token = await user.getIdTokenResult(force);
       if (current !== generation.current || auth?.currentUser?.uid !== user.uid) return;
-      setState({ user, status: hasAdminClaim(token.claims) ? 'admin' : 'restricted', error: null });
+      const allowed = await hasAdminAccess(user, token.claims);
+      if (current !== generation.current || auth?.currentUser?.uid !== user.uid) return;
+      setState({ user, status: allowed ? 'admin' : 'restricted', error: null });
     } catch {
       if (current !== generation.current) return;
       setState({ user, status: 'error', error: 'We could not verify your access. Check your connection and retry.' });
@@ -29,5 +34,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
     return () => { ++generation.current; unsubscribe(); };
   }, [resolveAccess]);
-  return <AuthContext.Provider value={{ ...state, refreshAccess: () => resolveAccess(auth?.currentUser ?? null, true) }}>{children}</AuthContext.Provider>;
+  function refreshProfile() {
+    setState(previous => auth?.currentUser && previous.user?.uid === auth.currentUser.uid
+      ? { ...previous, user: auth.currentUser }
+      : previous);
+  }
+  return <AuthContext.Provider value={{ ...state, refreshAccess: () => resolveAccess(auth?.currentUser ?? null, true), refreshProfile }}>{children}</AuthContext.Provider>;
 }

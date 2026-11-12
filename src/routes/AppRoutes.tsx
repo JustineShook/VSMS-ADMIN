@@ -14,6 +14,8 @@ import { VerificationPage } from '../pages/VerificationPage';
 import { ReportsPage } from '../pages/ReportsPage';
 import { ComplaintsPage } from '../pages/ComplaintsPage';
 import { ActionReviewPage } from '../pages/ActionReviewPage';
+import { SettingsPage } from '../pages/SettingsPage';
+import { ProfilePage } from '../pages/ProfilePage';
 export function AppRoutes() {
   return <Routes>
     <Route element={<AuthLayout />}>
@@ -38,6 +40,8 @@ export function AppRoutes() {
         <Route path="admin/notifications" element={<NotificationsPage />} />
         <Route path="admin/reports" element={<ReportsPage />} />
         <Route path="admin/complaints" element={<ComplaintsPage />} />
+        <Route path="admin/settings" element={<SettingsPage />} />
+        <Route path="admin/profile" element={<ProfilePage />} />
       </Route>
     </Route>
   </Routes>;

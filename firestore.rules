@@ -109,9 +109,15 @@ service cloud.firestore {
       return signedIn() && request.auth.uid == uid;
     }
 
-    function isAdmin() {
+    function hasAdminClaim() {
       return signedIn()
         && request.auth.token.get("admin", false) == true;
+    }
+
+    function isAdmin() {
+      let accessPath = /databases/$(database)/documents/adminStaffAccess/$(request.auth.uid);
+      return hasAdminClaim()
+        || (signedIn() && exists(accessPath) && get(accessPath).data.status == "active");
     }
 
     function listingHiddenAfterReview(uid) {
@@ -1879,18 +1885,49 @@ service cloud.firestore {
         && request.resource.data.updatedAt == request.time;
     }
 
+    function validContactPhone(data) {
+      return data.contactPhone is string
+        && data.contactPhone.matches("^\\+[1-9][0-9]{7,14}$")
+        && data.contactPhoneVerified == false;
+    }
+
     // General account data remains private to its account owner.
     match /users/{uid} {
       allow create: if isDocumentOwner(uid)
         && request.resource.data.uid == uid
-        && request.resource.data.role in ["owner", "onsite-mechanic", "shop-owner", "towing-company", "homegarage"];
+        && (!request.resource.data.keys().hasAny([
+              "contactPhone", "contactPhoneVerified"
+            ]) || validContactPhone(request.resource.data))
+        && (
+          request.resource.data.get("role", "") in [
+            "owner", "onsite-mechanic", "shop-owner",
+            "towing-company", "homegarage"
+          ]
+          || (
+            request.resource.data.keys().hasOnly([
+              "uid", "contactPhone", "contactPhoneVerified"
+            ])
+            && validContactPhone(request.resource.data)
+          )
+        );
       allow get: if isDocumentOwner(uid)
         || (isAdmin() && resource.data.role in ["onsite-mechanic", "shop-owner", "towing-company", "homegarage", "owner"]);
       allow list: if isAdmin();
       allow update: if validAdminAccountStatus(uid);
       allow update: if isDocumentOwner(uid)
+        && resource.data.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(["contactPhone", "contactPhoneVerified"])
+        && validContactPhone(request.resource.data);
+      allow update: if isDocumentOwner(uid)
         && request.resource.data.uid == resource.data.uid
         && request.resource.data.role == resource.data.role
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(["contactPhone", "contactPhoneVerified"])
+          || validContactPhone(request.resource.data)
+        )
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           "accountStatus", "accountStatusUpdatedAt", "accountStatusUpdatedBy", "accountStatusNotificationId", "subscription"
         ]);
@@ -2446,7 +2483,22 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Staff requests record manual review only; they never grant an Auth admin claim.
+    // Only an existing administrator can grant a staff access document.
+    match /adminStaffAccess/{uid} {
+      allow get: if isDocumentOwner(uid) || hasAdminClaim();
+      allow list: if hasAdminClaim();
+      allow create: if isAdmin()
+        && uid != request.auth.uid
+        && request.resource.data.keys().hasOnly(["status", "grantedBy", "grantedAt", "requestId"])
+        && request.resource.data.status == "active"
+        && request.resource.data.grantedBy == request.auth.uid
+        && request.resource.data.grantedAt == request.time
+        && request.resource.data.requestId is string;
+      allow update: if false;
+      allow delete: if isAdmin() && uid != request.auth.uid;
+    }
+
+    // Staff requests are reviewed by an administrator; approval is paired with an access record.
     match /adminStaffRequests/{requestId} {
       allow get, list: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
       allow create: if signedIn()
@@ -2458,17 +2510,22 @@ service cloud.firestore {
         && request.resource.data.status == "PENDING"
         && request.resource.data.requestedAt == request.time;
       allow update: if isAdmin()
-        && resource.data.status == "PENDING"
         && resource.data.uid != request.auth.uid
-        && request.resource.data.keys().hasOnly(["uid", "email", "displayName", "status", "requestedAt", "reviewedBy", "reviewedAt"])
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "reviewedBy", "reviewedAt"])
+        && request.resource.data.keys().hasOnly(["uid", "email", "displayName", "status", "requestedAt", "reviewedBy", "reviewedAt", "revokedBy", "revokedAt"])
         && request.resource.data.uid == resource.data.uid
         && request.resource.data.email == resource.data.email
         && request.resource.data.displayName == resource.data.displayName
         && request.resource.data.requestedAt == resource.data.requestedAt
-        && request.resource.data.status in ["MANUAL_GRANT_RECORDED", "REJECTED"]
-        && request.resource.data.reviewedBy == request.auth.uid
-        && request.resource.data.reviewedAt == request.time;
+        && ((resource.data.status == "PENDING"
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "reviewedBy", "reviewedAt"])
+            && request.resource.data.status in ["APPROVED", "REJECTED"]
+            && request.resource.data.reviewedBy == request.auth.uid
+            && request.resource.data.reviewedAt == request.time)
+          || (resource.data.status == "APPROVED"
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "revokedBy", "revokedAt"])
+            && request.resource.data.status == "REVOKED"
+            && request.resource.data.revokedBy == request.auth.uid
+            && request.resource.data.revokedAt == request.time));
       allow delete: if false;
     }
 

@@ -1,3 +1,4 @@
+import { formatRoleLabel } from '../lib/verification';
 import { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Clock3, RefreshCw, ShieldAlert, X } from 'lucide-react';
 import { bookingError, loadActionRiskQueue, updateProviderAccountStatus, type ActionRiskCase } from '../services/bookings';
@@ -67,7 +68,7 @@ export function ActionReviewPage() {
       const updating = working === key;
       return <section key={key} className="admin-panel overflow-hidden">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 p-5">
-          <div className="flex items-start gap-3"><span className="rounded-lg bg-amber-50 p-2 text-amber-700"><ShieldAlert size={19} /></span><div><div className="flex flex-wrap items-center gap-2"><h3 className="font-semibold text-slate-900">{item.name}</h3><span className="rounded-full bg-amber-100 px-2.5 py-1 text-[10px] font-semibold text-amber-900">{item.count} actions</span><span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${item.accountStatus === 'suspended' ? 'bg-red-100 text-red-800' : 'bg-emerald-50 text-emerald-800'}`}>{item.accountStatus === 'suspended' ? 'Suspended' : 'Active'}</span></div><p className="mt-1 text-xs text-slate-500">{item.role === 'owner' ? 'Vehicle owner' : item.account?.role ?? item.role} · {actionLabel(item)}</p></div></div>
+          <div className="flex items-start gap-3"><span className="rounded-lg bg-amber-50 p-2 text-amber-700"><ShieldAlert size={19} /></span><div><div className="flex flex-wrap items-center gap-2"><h3 className="font-semibold text-slate-900">{item.name}</h3><span className="rounded-full bg-amber-100 px-2.5 py-1 text-[10px] font-semibold text-amber-900">{item.count} actions</span><span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${item.accountStatus === 'suspended' ? 'bg-red-100 text-red-800' : 'bg-emerald-50 text-emerald-800'}`}>{item.accountStatus === 'suspended' ? 'Suspended' : 'Active'}</span></div><p className="mt-1 text-xs text-slate-500">{item.role === 'owner' ? 'Vehicle owner' : formatRoleLabel(item.account?.role ?? item.role)} · {actionLabel(item)}</p></div></div>
           <button className={item.accountStatus === 'suspended' ? 'secondary' : 'primary'} disabled={!item.account || updating} onClick={() => { setSelected(item); setReason(''); }}>
             {updating ? 'Saving…' : item.accountStatus === 'suspended' ? 'Reactivate account' : 'Review suspension'}
           </button>

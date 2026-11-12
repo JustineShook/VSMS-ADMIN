@@ -1,5 +1,5 @@
 import { auth, getDb } from '../lib/firebase';
-import { hasAdminClaim } from '../lib/authorization';
+import { hasAdminAccess } from '../lib/authorization';
 import type { Firestore } from 'firebase/firestore';
 
 export const providerRoles = ['onsite-mechanic', 'shop-owner', 'towing-company', 'homegarage'] as const;
@@ -55,7 +55,7 @@ export function reportCsvRows(report: ActivityReport): string[][] {
     ['Completed bookings', String(report.completed)],
     ['Completion rate', report.bookings ? `${completionPercent(report)}%` : 'No bookings'],
     ['Active providers (current)', String(report.activeProviders)],
-    ['Active provider definition', 'Published listings (visibility: active) for mechanics, shops, towing, and Home Garage; independent of report dates.'],
+    ['Active provider definition', 'Published listings (visibility: active) for Independent Mechanics, Repair Shops, towing, and Home Garage; independent of report dates.'],
     ['Average rating (reviews submitted in period)', formatReportRating(report.averageRating)],
     ['Review count', String(report.reviewCount)],
     ['Scope', 'Service bookings created in period, using current status. Parking sessions excluded by current Admin permissions. Reviews use submission dates, including reviews of older bookings and parking sessions.'],
@@ -83,8 +83,8 @@ export function summarizeReport(range: ReportRange, bookings: ReportRow[], revie
   const bucketDays = range === '7 days' ? 1 : range === '30 days' ? 5 : 15;
   const bucketCount = Math.ceil(days / bucketDays);
   const categories = [
-    { role: 'onsite-mechanic', label: 'Onsite Mechanics', value: 0, color: 'bg-brand' },
-    { role: 'shop-owner', label: 'Auto Shops', value: 0, color: 'bg-red-300' },
+    { role: 'onsite-mechanic', label: 'Independent Mechanics', value: 0, color: 'bg-brand' },
+    { role: 'shop-owner', label: 'Repair Shops', value: 0, color: 'bg-red-300' },
     { role: 'towing-company', label: 'Towing Companies', value: 0, color: 'bg-slate-400' },
     { role: 'homegarage', label: 'Home Garages', value: 0, color: 'bg-amber-400' },
     { role: 'unknown', label: 'Other / unspecified', value: 0, color: 'bg-slate-300' },
@@ -126,7 +126,7 @@ export function summarizeReport(range: ReportRange, bookings: ReportRow[], revie
 
 export async function loadActivityReport(range: ReportRange): Promise<ActivityReport> {
   const user = auth?.currentUser;
-  if (!user || !hasAdminClaim((await user.getIdTokenResult()).claims) || auth?.currentUser?.uid !== user.uid) {
+  if (!user || !(await hasAdminAccess(user)) || auth?.currentUser?.uid !== user.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { collection, getDocsFromServer, query, where } = await import('firebase/firestore');

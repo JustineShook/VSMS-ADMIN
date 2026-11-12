@@ -2,8 +2,8 @@ import { House, Store, Truck, Wrench } from 'lucide-react';
 import type { DashboardMetrics } from '../../services/bookings';
 
 const entries = [
-  { role: 'onsite-mechanic', label: 'Onsite Mechanics', Icon: Wrench },
-  { role: 'shop-owner', label: 'Auto Shops', Icon: Store },
+  { role: 'onsite-mechanic', label: 'Independent Mechanics', Icon: Wrench },
+  { role: 'shop-owner', label: 'Repair Shops', Icon: Store },
   { role: 'towing-company', label: 'Towing Companies', Icon: Truck },
   { role: 'homegarage', label: 'Home Garages', Icon: House },
 ];

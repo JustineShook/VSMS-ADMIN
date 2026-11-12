@@ -1,5 +1,7 @@
 import { browserSessionPersistence, createUserWithEmailAndPassword, setPersistence, signInWithEmailAndPassword, signOut, updateProfile } from 'firebase/auth';
 import { auth } from '../lib/firebase';
+import { saveContactPhone } from './contactProfile';
+import { validatePhoneNumber } from '../lib/phone';
 
 function configuredAuth() {
   if (!auth) throw new Error('Firebase is not configured.');
@@ -10,17 +12,23 @@ export async function login(email: string, password: string) {
   await setPersistence(instance, browserSessionPersistence);
   await signInWithEmailAndPassword(instance, email.trim(), password);
 }
-export async function register(name: string, email: string, password: string): Promise<string | null> {
+export async function register(name: string, email: string, password: string, contactPhone: string): Promise<string | null> {
+  const validation = validatePhoneNumber(contactPhone);
+  if (validation) throw new Error(validation);
   const instance = configuredAuth();
+  if (instance.currentUser) throw new Error('You are already signed in. Save your contact number from your existing account.');
   await setPersistence(instance, browserSessionPersistence);
   const { user } = await createUserWithEmailAndPassword(instance, email.trim(), password);
-  // Never create an admin role, claim, or shared mobile profile in browser code.
+  // Contact-only documents never assign a mobile role or administrator access.
+  const warnings: string[] = [];
   try {
     await updateProfile(user, { displayName: name.trim() });
-    return null;
   } catch {
-    return 'Your account was created, but your name could not be saved. Tell your administrator when requesting access.';
+    warnings.push('Your account was created, but your name could not be saved. Tell your administrator when requesting access.');
   }
+  try { await saveContactPhone(user.uid, contactPhone); }
+  catch { warnings.push('Your account was created, but your contact number could not be saved. Retry saving it below using this signed-in account; do not register again.'); }
+  return warnings.join(' ') || null;
 }
 export async function logout() { await signOut(configuredAuth()); }
 

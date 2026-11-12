@@ -1,6 +1,6 @@
 import type { Query, QueryConstraint, QueryDocumentSnapshot } from 'firebase/firestore';
 import { auth, getDb } from '../lib/firebase';
-import { hasAdminClaim } from '../lib/authorization';
+import { hasAdminAccess } from '../lib/authorization';
 import { loadPublishedProviderCounts, providerRoles, reportWindow } from './reports';
 
 export type BookingStatus = 'pending' | 'accepted' | 'vehicle_arrived' | 'diagnosing' | 'repairing' | 'en_route' | 'arrived' | 'in_progress' | 'completed' | 'rejected' | 'cancelled' | 'unknown';
@@ -107,7 +107,7 @@ export function summarizeDemoDashboard(accounts: DemoMetricAccount[], now = new 
 
 export async function loadDemoDashboardMetrics(): Promise<DemoDashboardMetrics> {
   const user = auth?.currentUser;
-  if (!user || !hasAdminClaim((await user.getIdTokenResult()).claims) || auth?.currentUser?.uid !== user.uid) {
+  if (!user || !(await hasAdminAccess(user)) || auth?.currentUser?.uid !== user.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { collection, getDocsFromServer, query, where } = await import('firebase/firestore');
@@ -168,8 +168,8 @@ function stringValue(value: unknown, fallback: string): string {
 
 function serviceLabel(value: unknown): string {
   const role = stringValue(value, '');
-  if (role === 'onsite-mechanic') return 'Onsite mechanic';
-  if (role === 'shop-owner') return 'Auto shop';
+  if (role === 'onsite-mechanic') return 'Independent Mechanic';
+  if (role === 'shop-owner') return 'Repair Shop';
   if (role === 'towing-company') return 'Towing';
   if (role === 'homegarage') return 'Home Garage';
   if (role === 'owner') return 'Vehicle owner';
@@ -200,7 +200,7 @@ export function groupActionRiskEvents(events: ActionRiskEvent[]): Omit<ActionRis
 
 export async function loadActionRiskQueue(now = new Date()): Promise<ActionRiskCase[]> {
   const admin = auth?.currentUser;
-  if (!admin || !hasAdminClaim((await admin.getIdTokenResult()).claims) || auth?.currentUser?.uid !== admin.uid) {
+  if (!admin || !(await hasAdminAccess(admin)) || auth?.currentUser?.uid !== admin.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { collection, doc, getDocFromServer, getDocsFromServer, orderBy, query, Timestamp, where } = await import('firebase/firestore');
@@ -282,7 +282,7 @@ function mapBookingDocuments(snapshot: { docs: QueryDocumentSnapshot[] }): Recen
 
 export async function loadRecentBookings(): Promise<RecentBooking[]> {
   const user = auth?.currentUser;
-  if (!user || !hasAdminClaim((await user.getIdTokenResult()).claims) || auth?.currentUser?.uid !== user.uid) {
+  if (!user || !(await hasAdminAccess(user)) || auth?.currentUser?.uid !== user.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { collection, getDocsFromServer, limit, orderBy, query } = await import('firebase/firestore');
@@ -292,7 +292,7 @@ export async function loadRecentBookings(): Promise<RecentBooking[]> {
 
 export async function loadBookingsPage(cursor: QueryDocumentSnapshot | null = null): Promise<BookingPage> {
   const user = auth?.currentUser;
-  if (!user || !hasAdminClaim((await user.getIdTokenResult()).claims) || auth?.currentUser?.uid !== user.uid) {
+  if (!user || !(await hasAdminAccess(user)) || auth?.currentUser?.uid !== user.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { collection, getDocsFromServer, limit, orderBy, query, startAfter } = await import('firebase/firestore');
@@ -304,7 +304,7 @@ export async function loadBookingsPage(cursor: QueryDocumentSnapshot | null = nu
 
 export async function loadBookingDetails(bookingId: string): Promise<Record<string, unknown>> {
   const user = auth?.currentUser;
-  if (!user || !hasAdminClaim((await user.getIdTokenResult()).claims) || auth?.currentUser?.uid !== user.uid) {
+  if (!user || !(await hasAdminAccess(user)) || auth?.currentUser?.uid !== user.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { doc, getDocFromServer } = await import('firebase/firestore');
@@ -315,7 +315,7 @@ export async function loadBookingDetails(bookingId: string): Promise<Record<stri
 
 export async function loadBookingActivity(now = new Date()): Promise<BookingActivityDay[]> {
   const user = auth?.currentUser;
-  if (!user || !hasAdminClaim((await user.getIdTokenResult()).claims) || auth?.currentUser?.uid !== user.uid) {
+  if (!user || !(await hasAdminAccess(user)) || auth?.currentUser?.uid !== user.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { collection, getCountFromServer, query, where } = await import('firebase/firestore');
@@ -333,7 +333,7 @@ export async function loadBookingActivity(now = new Date()): Promise<BookingActi
 
 export async function loadDashboardMetrics(): Promise<DashboardMetrics> {
   const user = auth?.currentUser;
-  if (!user || !hasAdminClaim((await user.getIdTokenResult()).claims) || auth?.currentUser?.uid !== user.uid) {
+  if (!user || !(await hasAdminAccess(user)) || auth?.currentUser?.uid !== user.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { collection, collectionGroup, getCountFromServer, query, where } = await import('firebase/firestore');
@@ -359,7 +359,7 @@ export async function loadDashboardMetrics(): Promise<DashboardMetrics> {
 
 export async function loadProviderDirectory(role: ProviderDirectoryRole): Promise<ProviderListing[]> {
   const user = auth?.currentUser;
-  if (!user || !hasAdminClaim((await user.getIdTokenResult()).claims) || auth?.currentUser?.uid !== user.uid) {
+  if (!user || !(await hasAdminAccess(user)) || auth?.currentUser?.uid !== user.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { collection, doc, getDocFromServer, getDocsFromServer, query, where } = await import('firebase/firestore');
@@ -405,7 +405,7 @@ export async function loadProviderDirectory(role: ProviderDirectoryRole): Promis
       const services = Array.isArray(source.services) ? source.services.filter((item): item is string => typeof item === 'string') : [];
       return {
         id: account.id,
-        name: stringValue(source.businessName, stringValue(userData.displayName, stringValue(userData.name, stringValue(userData.email, 'Auto shop')))),
+        name: stringValue(source.businessName, stringValue(userData.displayName, stringValue(userData.name, stringValue(userData.email, 'Repair Shop')))),
         role,
         availability: stringValue(source.availability, stringValue(source.status, 'Unknown')),
         serviceArea: stringValue(source.serviceAreaLabel, stringValue(source.address, 'Not provided')),
@@ -447,7 +447,7 @@ export async function loadProviderDirectory(role: ProviderDirectoryRole): Promis
 
 export async function loadProviderVerificationData(provider: ProviderListing): Promise<Record<string, unknown>> {
   const admin = auth?.currentUser;
-  if (!admin || !hasAdminClaim((await admin.getIdTokenResult()).claims) || auth?.currentUser?.uid !== admin.uid) {
+  if (!admin || !(await hasAdminAccess(admin)) || auth?.currentUser?.uid !== admin.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { doc, getDocFromServer } = await import('firebase/firestore');
@@ -475,7 +475,7 @@ export interface AdminDemoSubscription {
 
 export async function loadProviderDemoSubscription(provider: ProviderListing): Promise<AdminDemoSubscription> {
   const admin = auth?.currentUser;
-  if (!admin || !hasAdminClaim((await admin.getIdTokenResult()).claims) || auth?.currentUser?.uid !== admin.uid) {
+  if (!admin || !(await hasAdminAccess(admin)) || auth?.currentUser?.uid !== admin.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   if (provider.role === 'owner') throw new Error('Demo subscriptions apply to service providers only.');
@@ -564,7 +564,7 @@ function providerMeetsPublishingRequirements(
 
 export async function updateProviderAccountStatus(provider: ProviderListing, nextStatus: 'active' | 'suspended', reason = ''): Promise<ProviderAccountStatusResult> {
   const admin = auth?.currentUser;
-  if (!admin || !hasAdminClaim((await admin.getIdTokenResult()).claims) || auth?.currentUser?.uid !== admin.uid) {
+  if (!admin || !(await hasAdminAccess(admin)) || auth?.currentUser?.uid !== admin.uid) {
     throw new Error('Administrator access could not be verified. Sign in again.');
   }
   const { collection, doc, runTransaction, serverTimestamp, updateDoc } = await import('firebase/firestore');

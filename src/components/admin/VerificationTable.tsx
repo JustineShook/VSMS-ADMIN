@@ -55,8 +55,8 @@ export function VerificationTable() {
         <select id="verification-role-filter" className="field w-auto py-2 text-xs" value={roleFilter} onChange={event => setRoleFilter(event.target.value as typeof roleFilter)}>
           <option value="all">All account types</option>
           <option value="owner">Vehicle Owners</option>
-          <option value="onsite-mechanic">Onsite Mechanics</option>
-          <option value="shop-owner">Auto Shops</option>
+          <option value="onsite-mechanic">Independent Mechanics</option>
+          <option value="shop-owner">Repair Shops</option>
           <option value="towing-company">Towing Companies</option>
           <option value="homegarage">Home Garage</option>
         </select>

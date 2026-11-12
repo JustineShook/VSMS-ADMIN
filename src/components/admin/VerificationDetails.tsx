@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
 import type { Application } from '../../types/verification';
-import { approvalProblem, display, documentUrl, field, roleLabels } from '../../lib/verification';
+import { approvalProblem, display, documentUrl, field, roleLabels, formatRoleLabel, formatCategoryLabel } from '../../lib/verification';
 import { loadApplicantName, reviewApplication, verificationError } from '../../services/verification';
 
 function labelFor(key: string): string {
@@ -25,7 +25,7 @@ function MechanicProfileFields({ data }: { data: Record<string, unknown> }) {
   return <div className="space-y-4">
     {scalars.length > 0 && <dl className="grid gap-4 sm:grid-cols-2">{scalars.map(([key, value]) => {
       const url = documentUrl(value);
-      return <div key={key}><dt className="text-xs text-slate-500">{labelFor(key)}</dt><dd className="mt-1 break-words text-sm">{isSensitiveKey(key) ? 'Hidden for privacy' : isTimestamp(value) ? value.toDate().toLocaleString() : url ? <a href={url} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" className="inline-flex items-center gap-1 text-brand underline">Open submitted file <ExternalLink size={13} /></a> : display(value)}</dd></div>;
+      return <div key={key}><dt className="text-xs text-slate-500">{labelFor(key)}</dt><dd className="mt-1 break-words text-sm">{isSensitiveKey(key) ? 'Hidden for privacy' : isTimestamp(value) ? value.toDate().toLocaleString() : url ? <a href={url} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" className="inline-flex items-center gap-1 text-brand underline">Open submitted file <ExternalLink size={13} /></a> : (['role', 'providerRole', 'bookingType'].includes(key) ? formatRoleLabel(value) : ['category', 'providerCategory'].includes(key) ? formatCategoryLabel(value) : display(value))}</dd></div>;
     })}</dl>}
     {arrays.map(([key, value]) => <div key={key}><h4 className="mb-2 text-xs font-medium text-slate-500">{labelFor(key)}</h4><p className="break-words text-sm">{Array.isArray(value) ? value.map(item => typeof item === 'object' ? JSON.stringify(item) : display(item)).join(', ') || 'Not provided' : display(value)}</p></div>)}
     {nested.map(([key, value]) => <section key={key} className="rounded-md border border-slate-100 p-4"><h4 className="mb-3 text-sm font-semibold">{labelFor(key)}</h4><MechanicProfileFields data={value as Record<string, unknown>} /></section>)}
@@ -54,6 +54,7 @@ export function VerificationDetails({ application, onClose, onSaved }: { applica
   const [decision, setDecision] = useState<'VERIFIED' | 'REJECTED' | null>(null);
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
   const [error, setError] = useState('');
   const [applicant, setApplicant] = useState('Loading…');
   useEffect(() => { dialog.current?.showModal(); }, []);
@@ -64,15 +65,35 @@ export function VerificationDetails({ application, onClose, onSaved }: { applica
   }, [application.uid]);
   const problem = approvalProblem(application);
   async function save() {
-    if (!decision || busy) return;
+    if (!decision || pending.current) return;
+    if (decision === 'REJECTED' && (reason.trim().length < 5 || reason.trim().length > 500)) {
+      setError('Enter a rejection reason of 5–500 characters.');
+      return;
+    }
+    pending.current = true;
     setBusy(true); setError('');
     try {
       await reviewApplication(application, decision, reason);
       onSaved(`${application.name} ${decision === 'VERIFIED' ? 'approved' : 'rejected'}. ${decision === 'VERIFIED' && application.role !== 'owner' ? 'The provider can publish through the mobile Public Listing screen.' : decision === 'REJECTED' ? 'The rejection reason was saved.' : 'The vehicle owner verification was saved.'}`);
     } catch (err) { setError(verificationError(err)); }
-    finally { setBusy(false); }
+    finally { pending.current = false; setBusy(false); }
   }
-  return <dialog ref={dialog} onCancel={event => { event.preventDefault(); if (!busy) onClose(); }} aria-labelledby="verification-title" className="m-auto max-h-[90dvh] w-[calc(100%_-_2rem)] max-w-[720px] overflow-y-auto rounded-lg border border-slate-200 bg-white p-0 text-slate-800 shadow-xl backdrop:bg-slate-900/40">
+  function cancelRejection() {
+    if (pending.current) return;
+    setDecision(null); setReason(''); setError('');
+  }
+  if (decision === 'REJECTED') return <dialog ref={dialog} onCancel={event => { event.preventDefault(); cancelRejection(); }} aria-labelledby="reject-verification-title" className="m-auto max-h-[90dvh] w-[calc(100%_-_2rem)] max-w-lg overflow-y-auto rounded-lg border border-slate-200 bg-white p-0 text-slate-800 shadow-xl backdrop:bg-slate-900/40">
+    <div className="flex items-start justify-between gap-4 border-b border-slate-200 p-5"><h2 id="reject-verification-title" className="text-lg font-semibold">Reject application</h2><button type="button" className="admin-icon" onClick={cancelRejection} disabled={busy} aria-label="Close rejection confirmation"><X size={20} /></button></div>
+    <form className="space-y-4 p-5" onSubmit={event => { event.preventDefault(); void save(); }}>
+      <p className="text-sm">Reject the application from <strong>{application.name}</strong>?</p>
+      <p className="break-all text-xs text-slate-500">{roleLabels[application.role]} · Account ID: {application.uid}</p>
+      <div><label htmlFor="rejection-reason" className="mb-2 block text-sm font-medium">Rejection reason</label><textarea id="rejection-reason" className="field min-h-28" value={reason} onChange={event => setReason(event.target.value)} required minLength={5} maxLength={500} disabled={busy} autoFocus aria-describedby="rejection-reason-hint" /><p id="rejection-reason-hint" className="mt-2 text-xs text-slate-500">Enter 5–500 characters. This reason will be shared with the applicant.</p></div>
+      {error && <p role="alert" className="notice">{error}</p>}
+      {busy && <p role="status" className="text-sm text-slate-500">Saving rejection...</p>}
+      <div className="flex flex-wrap gap-3"><button type="submit" className="primary" disabled={busy || reason.trim().length < 5 || reason.trim().length > 500}>{busy ? 'Saving...' : 'Confirm rejection'}</button><button type="button" className="secondary" onClick={cancelRejection} disabled={busy}>Cancel</button></div>
+    </form>
+  </dialog>;
+  return <dialog ref={dialog} onCancel={event => { event.preventDefault(); if (!pending.current) onClose(); }} aria-labelledby="verification-title" className="m-auto max-h-[90dvh] w-[calc(100%_-_2rem)] max-w-[720px] overflow-y-auto rounded-lg border border-slate-200 bg-white p-0 text-slate-800 shadow-xl backdrop:bg-slate-900/40">
     <div className="flex items-start justify-between gap-4 border-b border-slate-200 p-5"><div><h2 id="verification-title" className="text-lg font-semibold">{application.name}</h2><p className="mt-1 text-xs text-slate-500">{roleLabels[application.role]} · {application.legacy ? 'Unverified legacy shop' : 'PENDING'}</p></div><button className="admin-icon" onClick={onClose} disabled={busy} aria-label="Close verification details"><X size={20} /></button></div>
     <div className="space-y-5 p-5">
       <p className="break-all text-xs text-slate-500">Account holder: {applicant}<br />Account ID: {application.uid} · Submitted: {application.submitted}</p>
@@ -88,10 +109,10 @@ export function VerificationDetails({ application, onClose, onSaved }: { applica
       <p className="text-xs leading-5 text-slate-500">Approval does not publish a listing automatically. Any existing listing is hidden until the approved provider republishes it through the mobile app. Private documents are never copied to public listings.</p>
       {problem && <p className="notice">{problem}</p>}
       {error && <p role="alert" className="notice">{error}</p>}
-      {!decision ? <div className="flex flex-wrap gap-3"><button className="primary" disabled={!!problem} onClick={() => setDecision('VERIFIED')}>Approve</button><button className="secondary" onClick={() => setDecision('REJECTED')}>Reject</button></div> : <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+      {!decision ? <div className="flex flex-wrap gap-3"><button className="primary" disabled={!!problem} onClick={() => setDecision('VERIFIED')}>Approve</button><button className="secondary" onClick={() => { setReason(''); setError(''); setDecision('REJECTED'); }}>Reject</button></div> : <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
         <p className="text-sm font-semibold">Confirm {decision === 'VERIFIED' ? 'approval' : 'rejection'} of {application.name}?</p>
-        <div><label htmlFor="rejection-reason" className="mb-2 block text-xs">{decision === 'REJECTED' ? 'Rejection reason (5–500 characters)' : 'Admin note (optional)'}</label><textarea id="rejection-reason" className="field min-h-24" value={reason} onChange={event => setReason(event.target.value)} maxLength={500} disabled={busy} required={decision === 'REJECTED'} /></div>
-        <div className="flex flex-wrap gap-3"><button className="primary" disabled={busy || (decision === 'REJECTED' && reason.trim().length < 5)} onClick={() => void save()}>{busy ? 'Saving…' : 'Confirm decision'}</button><button className="secondary" disabled={busy} onClick={() => { setDecision(null); setError(''); }}>Cancel</button></div>
+        <div><label htmlFor="rejection-reason" className="mb-2 block text-xs">Admin note (optional)</label><textarea id="rejection-reason" className="field min-h-24" value={reason} onChange={event => setReason(event.target.value)} maxLength={500} disabled={busy} /></div>
+        <div className="flex flex-wrap gap-3"><button className="primary" disabled={busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Confirm decision'}</button><button className="secondary" disabled={busy} onClick={() => { setDecision(null); setError(''); }}>Cancel</button></div>
       </div>}
     </div>
   </dialog>;
