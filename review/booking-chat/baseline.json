@@ -1,0 +1,12 @@
+{
+  "project": "veresc-16c53",
+  "database": "(default)",
+  "release": "projects/veresc-16c53/releases/cloud.firestore",
+  "ruleset": "projects/veresc-16c53/rulesets/8066e1ce-4888-4c41-93bd-22e93d39ca2a",
+  "releaseUpdated": "2026-11-12T13:33:41.622144Z",
+  "retrievedAt": "2026-11-12T16:28:29.493Z",
+  "deployedSha256": "79163c50d2d7513e4c13f7b40c6f9f9e1f1e8cb56c87c4e2cbe6278b4390c4e9",
+  "candidateSha256": "3ab5bad87e5865fbd8ed0d49483d1b32557a8e9689c2d959cb14910ba84f527b",
+  "chatBlockSha256": "a5ad3823a0f19e5cec4953793b7d6249c46dc1054f2808559f73fc3e8e8c945a",
+  "mobileWorkingRulesSha256": "379999062a28330360f9739a53ee20619d29a747a0a090b89b40a35118a0c6ce"
+}

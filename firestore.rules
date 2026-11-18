@@ -801,6 +801,58 @@ service cloud.firestore {
         || !existsAfter(scheduleReservationPath(booking));
     }
 
+    function validBookingReportNoticeCreate(uid, notificationId, inboxType) {
+      let data = request.resource.data;
+      let reportPath = /databases/$(database)/documents/complaints/$(data.reportId);
+      let report = getAfter(reportPath).data;
+      let booking = get(/databases/$(database)/documents/bookings/$(data.bookingId)).data;
+      return signedIn()
+        && data.keys().hasOnly([
+          "kind", "reportId", "bookingId", "bookingType",
+          "customerId", "providerId", "customerName", "providerName",
+          "vehicle", "problem", "pickupLocation", "destination",
+          "status", "title", "message", "isRead", "readAt",
+          "createdAt", "updatedAt"
+        ])
+        && data.kind == "booking_report"
+        && data.bookingId is string
+        && data.reportId == data.bookingId + "_" + request.auth.uid
+        && notificationId == "report_" + data.reportId
+        && !exists(reportPath)
+        && report.createdAt == request.time
+        && report.reporterId == request.auth.uid
+        && report.reportedUserId == uid
+        && report.bookingId == data.bookingId
+        && report.bookingType == data.bookingType
+        && booking.bookingType == data.bookingType
+        && data.bookingType in [
+          "onsite-mechanic", "towing-company", "shop-owner", "homegarage"
+        ]
+        && data.customerId == booking.customerId
+        && data.providerId == booking.providerId
+        && (
+          (inboxType == "customer"
+            && uid == booking.customerId
+            && request.auth.uid == booking.providerId)
+          || (inboxType == booking.bookingType
+            && uid == booking.providerId
+            && request.auth.uid == booking.customerId)
+        )
+        && data.customerName == booking.get("customerName", "Customer")
+        && data.providerName == booking.get("providerName", "Provider")
+        && data.vehicle == booking.get("vehicle", "Vehicle")
+        && data.problem == booking.get("problem", "")
+        && data.pickupLocation == booking.get("pickupLocation", "")
+        && data.destination == booking.get("destination", "")
+        && data.status == booking.status
+        && data.title == "Booking report"
+        && data.message == "A report was submitted regarding your booking."
+        && data.isRead == false
+        && data.readAt == null
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
     function validCustomerNotificationCreate(uid, notificationId) {
       let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
       let previousBooking = get(bookingPath).data;
@@ -1834,6 +1886,18 @@ service cloud.firestore {
         && request.resource.data.mechanicLocationUpdatedAt == request.time;
     }
 
+    function validTowingLocationUpdate() {
+      return resource.data.bookingType == "towing-company"
+        && resource.data.status in ["accepted", "en_route", "arrived", "in_progress"]
+        && request.resource.data.liveProviderLatitude is number
+        && request.resource.data.liveProviderLatitude >= -90
+        && request.resource.data.liveProviderLatitude <= 90
+        && request.resource.data.liveProviderLongitude is number
+        && request.resource.data.liveProviderLongitude >= -180
+        && request.resource.data.liveProviderLongitude <= 180
+        && request.resource.data.providerLocationUpdatedAt == request.time;
+    }
+
     function validProviderReview(reviewId) {
       let bookingPath = /databases/$(database)/documents/bookings/$(reviewId);
       let booking = get(bookingPath).data;
@@ -1960,7 +2024,9 @@ service cloud.firestore {
 
       match /notifications/{notificationId} {
         allow get, list: if isDocumentOwner(uid);
-        allow create: if validCustomerNotificationCreate(uid, notificationId);
+        allow create: if request.resource.data.get("kind", "") == "booking_report"
+          ? validBookingReportNoticeCreate(uid, notificationId, "customer")
+          : validCustomerNotificationCreate(uid, notificationId);
         allow update: if (isDocumentOwner(uid)
             && resource.data.customerId == uid
             && resource.data.isRead == false
@@ -1973,7 +2039,9 @@ service cloud.firestore {
 
       match /mechanicNotifications/{notificationId} {
         allow get, list: if isDocumentOwner(uid);
-        allow create: if validMechanicNotificationCreate(uid, notificationId);
+        allow create: if request.resource.data.get("kind", "") == "booking_report"
+          ? validBookingReportNoticeCreate(uid, notificationId, "onsite-mechanic")
+          : validMechanicNotificationCreate(uid, notificationId);
         allow update: if (isDocumentOwner(uid)
             && resource.data.providerId == uid
             && resource.data.isRead == false
@@ -1986,7 +2054,9 @@ service cloud.firestore {
 
       match /towingNotifications/{notificationId} {
         allow get, list: if isDocumentOwner(uid);
-        allow create: if validTowingNotificationCreate(uid, notificationId);
+        allow create: if request.resource.data.get("kind", "") == "booking_report"
+          ? validBookingReportNoticeCreate(uid, notificationId, "towing-company")
+          : validTowingNotificationCreate(uid, notificationId);
         allow update: if (isDocumentOwner(uid)
             && resource.data.providerId == uid
             && resource.data.isRead == false
@@ -1999,7 +2069,9 @@ service cloud.firestore {
 
       match /shopNotifications/{notificationId} {
         allow get, list: if isDocumentOwner(uid);
-        allow create: if validShopNotificationCreate(uid, notificationId);
+        allow create: if request.resource.data.get("kind", "") == "booking_report"
+          ? validBookingReportNoticeCreate(uid, notificationId, "shop-owner")
+          : validShopNotificationCreate(uid, notificationId);
         allow update: if (isDocumentOwner(uid)
             && resource.data.providerId == uid
             && resource.data.isRead == false
@@ -2012,7 +2084,9 @@ service cloud.firestore {
 
       match /homeGarageNotifications/{notificationId} {
         allow get, list: if isDocumentOwner(uid);
-        allow create: if validHomeGarageNotificationCreate(uid, notificationId);
+        allow create: if request.resource.data.get("kind", "") == "booking_report"
+          ? validBookingReportNoticeCreate(uid, notificationId, "homegarage")
+          : validHomeGarageNotificationCreate(uid, notificationId);
         allow update: if (isDocumentOwner(uid) && resource.data.providerId == uid
             && resource.data.isRead == false && request.resource.data.isRead == true
             && request.resource.data.readAt == request.time
@@ -2348,6 +2422,61 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/bookings/$(resource.data.bookingId)).data.status == "cancelled";
     }
 
+
+    // Backend-created grants authorize only jobs already in service at suspension.
+    function providerBookingInService(b) {
+      return (b.bookingType in ["onsite-mechanic", "towing-company"]
+          && b.status in ["accepted", "en_route", "arrived", "in_progress"])
+        || (b.bookingType == "shop-owner"
+          && b.status in ["accepted", "vehicle_arrived", "diagnosing", "repairing"])
+        || (b.bookingType == "homegarage"
+          && b.status in ["accepted", "vehicle_arrived", "diagnosing", "repairing", "in_progress"]);
+    }
+
+    function hasSuspensionContinuation(bookingId, b) {
+      let accountPath = /databases/$(database)/documents/users/$(b.providerId);
+      let grantPath = /databases/$(database)/documents/providerContinuationGrants/$(bookingId);
+      return signedIn()
+        && b.providerId == request.auth.uid
+        && providerBookingInService(b)
+        && exists(accountPath)
+        && get(accountPath).data.uid == b.providerId
+        && get(accountPath).data.role == b.bookingType
+        && get(accountPath).data.accountStatus == "suspended"
+        && exists(grantPath)
+        && get(grantPath).data.providerId == b.providerId
+        && get(grantPath).data.customerId == b.customerId
+        && get(grantPath).data.bookingType == b.bookingType
+        && get(grantPath).data.suspensionId == get(accountPath).data.accountStatusNotificationId;
+    }
+
+    match /providerRisk/{uid} {
+      allow get: if isDocumentOwner(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+      match /events/{bookingId} {
+        allow get, list: if isDocumentOwner(uid) || isAdmin();
+        allow create, update, delete: if false;
+      }
+    }
+
+    match /providerSuspensionCases/{caseId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /providerContinuationGrants/{bookingId} {
+      allow get: if isAdmin() || (signedIn()
+        && get(/databases/$(database)/documents/bookings/$(bookingId)).data.providerId == request.auth.uid);
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /providerRiskPolicy/{policyId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
     match /bookings/{bookingId} {
       function providerTransitionAllowed() {
         return resource.data.bookingType == "shop-owner"
@@ -2366,12 +2495,32 @@ service cloud.firestore {
           && request.resource.data.completionNote.size() <= 160);
       }
 
+      function validEstimatedCompletionUpdate() {
+        let changed = request.resource.data.diff(resource.data).affectedKeys();
+        return changed.hasOnly(["estimatedCompletionAt"])
+          && changed.hasAll(["estimatedCompletionAt"])
+          && ((resource.data.bookingType in ["onsite-mechanic", "towing-company"]
+                && resource.data.status == "in_progress")
+            || (resource.data.bookingType == "shop-owner"
+                && resource.data.status in ["diagnosing", "repairing"])
+            || (resource.data.bookingType == "homegarage"
+                && resource.data.status in ["diagnosing", "repairing", "in_progress"]))
+          && request.resource.data.estimatedCompletionAt is timestamp
+          && request.resource.data.estimatedCompletionAt > request.time
+          && request.resource.data.estimatedCompletionAt <= request.time + duration.value(7, "d");
+      }
+
       function providerUpdateAllowed() {
         return resource.data.providerId == request.auth.uid
-          && accountIsActive(request.auth.uid)
+          && (accountIsActive(request.auth.uid)
+            || (hasSuspensionContinuation(bookingId, resource.data)
+              && !(request.resource.data.status in ["pending", "rejected", "cancelled"])))
           && ((request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                 "mechanicLatitude", "mechanicLongitude", "mechanicLocationUpdatedAt"
               ]) && validMechanicLocationUpdate())
+            || (request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                "liveProviderLatitude", "liveProviderLongitude", "providerLocationUpdatedAt"
+              ]) && validTowingLocationUpdate())
             || ((request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"])
                 || (resource.data.bookingType in ["onsite-mechanic", "towing-company"]
                   && resource.data.status == "pending"
@@ -2422,7 +2571,10 @@ service cloud.firestore {
       allow get, list: if signedIn()
         && (resource.data.customerId == request.auth.uid
           || resource.data.providerId == request.auth.uid);
-      allow update: if signedIn() && (providerUpdateAllowed() || customerCancellationAllowed());
+      allow update: if signedIn() && (
+        request.resource.data.diff(resource.data).affectedKeys().hasAny(["estimatedCompletionAt"])
+          ? (resource.data.providerId == request.auth.uid && (accountIsActive(request.auth.uid) || hasSuspensionContinuation(bookingId, resource.data)) && validEstimatedCompletionUpdate())
+          : (providerUpdateAllowed() || customerCancellationAllowed()));
       allow delete: if false;
     }
 
@@ -2527,6 +2679,76 @@ service cloud.firestore {
             && request.resource.data.revokedBy == request.auth.uid
             && request.resource.data.revokedAt == request.time));
       allow delete: if false;
+    }
+
+    match /bookings/{bookingId}/messages/{messageId} {
+      function chatBooking() {
+        return get(
+          /databases/$(database)/documents/bookings/$(bookingId)
+        ).data;
+      }
+
+      function chatParticipant(b) {
+        return b.bookingType in [
+            "onsite-mechanic", "towing-company",
+            "shop-owner", "homegarage"
+          ]
+          && (b.customerId == request.auth.uid
+            || b.providerId == request.auth.uid);
+      }
+
+      function chatIsOpen(b) {
+        return (
+            b.bookingType in ["onsite-mechanic", "towing-company"]
+            && b.status in [
+              "accepted", "en_route", "arrived", "in_progress"
+            ]
+          ) || (
+            b.bookingType == "shop-owner"
+            && b.status in [
+              "accepted", "vehicle_arrived", "diagnosing", "repairing"
+            ]
+          ) || (
+            b.bookingType == "homegarage"
+            && b.status in [
+              "accepted", "vehicle_arrived", "diagnosing",
+              "repairing", "in_progress"
+            ]
+          );
+      }
+
+      function canReadChat() {
+        let b = chatBooking();
+        return chatParticipant(b)
+          && (chatIsOpen(b)
+            || b.status in ["completed", "cancelled", "rejected"]);
+      }
+
+      function canCreateMessage() {
+        let b = chatBooking();
+        let m = request.resource.data;
+        return chatParticipant(b)
+          && chatIsOpen(b)
+          && (accountIsActive(request.auth.uid) || hasSuspensionContinuation(bookingId, b))
+          && m.keys().hasAll(["senderId", "text", "createdAt"])
+          && m.keys().hasOnly(["senderId", "text", "createdAt"])
+          && m.senderId == request.auth.uid
+          && m.text is string
+          && m.text.size() >= 1
+          && m.text.size() <= 1000
+          && m.text.matches("(?s).*\\S.*")
+          && m.createdAt == request.time;
+      }
+
+      allow get: if signedIn() && canReadChat();
+
+      allow list: if signedIn()
+        && request.query.limit != null
+        && request.query.limit <= 50
+        && canReadChat();
+
+      allow create: if signedIn() && canCreateMessage();
+      allow update, delete: if false;
     }
 
     match /{document=**} {

@@ -160,6 +160,40 @@ export interface ActionRiskCase {
   count: number;
   events: ActionRiskEvent[];
   account: ProviderListing | null;
+  automaticCaseId?: string;
+  caseStatus?: 'open' | 'resolved';
+}
+
+/** Kept separate from the historical client-counted queue. These records do
+ * not expire when their contributing events leave the rolling window. */
+export async function loadAutomaticSuspensionCases(): Promise<ActionRiskCase[]> {
+  const admin = auth?.currentUser;
+  if (!admin || !(await hasAdminAccess(admin)) || auth?.currentUser?.uid !== admin.uid) throw new Error('Administrator access could not be verified.');
+  const { collection, doc, getDocFromServer, getDocsFromServer, orderBy, query } = await import('firebase/firestore');
+  const db = await getDb();
+  const snapshot = await getDocsFromServer(query(collection(db, 'providerSuspensionCases'), orderBy('createdAt', 'desc')));
+  return Promise.all(snapshot.docs.map(async item => {
+    const data = item.data();
+    const uid = String(data.providerId);
+    const [user, listing] = await Promise.all([getDocFromServer(doc(db, 'users', uid)), getDocFromServer(doc(db, 'providerListings', uid))]);
+    const accountData = user.data() ?? {}, listingData = listing.data() ?? {};
+    const role = data.providerRole as ProviderDirectoryRole;
+    const name = stringValue(accountData.displayName, 'Provider');
+    const accountStatus = accountData.accountStatus === 'suspended' ? 'suspended' as const : 'active' as const;
+    const account: ProviderListing | null = user.exists() ? {
+      id: uid, name, role, accountStatus,
+      availability: stringValue(listingData.availability, 'Unavailable'),
+      serviceArea: stringValue(listingData.serviceAreaLabel, 'Not provided'), services: [],
+      listingVisibility: listing.exists() ? listingData.visibility === 'active' ? 'active' : 'inactive' : 'missing',
+    } : null;
+    const events: ActionRiskEvent[] = (Array.isArray(data.evidence) ? data.evidence : []).map((e: Record<string, unknown>) => ({
+      bookingId: String(e.bookingId), eventType: 'provider_decline', actorId: uid, actorName: name, role,
+      eventAt: (e.occurredAt as { toDate(): Date }).toDate(), service: serviceLabel(role), status: 'rejected',
+      reason: stringValue(e.reason, 'No reason saved.'),
+    }));
+    return { id: uid, name, role, accountStatus, account, count: Number(data.count), events,
+      eventType: 'provider_decline' as const, automaticCaseId: item.id, caseStatus: data.status === 'resolved' ? 'resolved' as const : 'open' as const };
+  }));
 }
 
 function stringValue(value: unknown, fallback: string): string {
@@ -578,7 +612,7 @@ export async function updateProviderAccountStatus(provider: ProviderListing, nex
   const cleanReason = reason.trim().slice(0, 500);
   const initialResult = await runTransaction(db, async transaction => {
     const [userSnapshot, listingSnapshot] = await Promise.all([transaction.get(userRef), transaction.get(listingRef)]);
-    if (!userSnapshot.exists() || (!listingSnapshot.exists() && provider.role !== 'owner' && provider.role !== 'shop-owner')) throw new Error('The provider account or listing no longer exists. Refresh the page.');
+    if (!userSnapshot.exists()) throw new Error('The provider account no longer exists. Refresh the page.');
     if (userSnapshot.data().role !== provider.role || (listingSnapshot.exists() && listingSnapshot.data().role !== provider.role)) throw new Error('The provider role changed. Refresh the page and retry.');
     const previousStatus = userSnapshot.data().accountStatus === 'suspended' ? 'suspended' : 'active';
     const beforeListingVisibility: ProviderAccountStatusResult['listingVisibility'] = provider.role === 'owner'

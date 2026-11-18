@@ -1,0 +1,36 @@
+{
+  "candidateSha256": "3ab5bad87e5865fbd8ed0d49483d1b32557a8e9689c2d959cb14910ba84f527b",
+  "deployedSha256": "79163c50d2d7513e4c13f7b40c6f9f9e1f1e8cb56c87c4e2cbe6278b4390c4e9",
+  "emulatorOnly": true,
+  "projects": [
+    "demo-veresc-chat",
+    "demo-veresc-admin"
+  ],
+  "checks": [
+    {
+      "name": "Chat rules and actual service integration on candidate",
+      "passed": 13,
+      "failed": 0
+    },
+    {
+      "name": "Contact and existing-feature regressions on candidate",
+      "passed": 33,
+      "failed": 0
+    },
+    {
+      "name": "Same regressions on retrieved deployed snapshot",
+      "passed": 33,
+      "failed": 0
+    },
+    {
+      "name": "Mocked chat service and UI",
+      "passed": 11,
+      "failed": 0
+    }
+  ],
+  "expressionOrAccessLimitFailures": 0,
+  "contactArtifactUnchanged": true,
+  "mobileWorkingRulesUnchanged": true,
+  "deployed": false,
+  "liveMessagesWritten": false
+}

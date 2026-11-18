@@ -1,0 +1,2575 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Temporary rollout compatibility: a missing reason is accepted for old
+    // clients, but a supplied reason must contain non-whitespace text.
+    function optionalBookingReasonIsValid(data, field) {
+      return !data.keys().hasAny([field])
+        || (data[field] is string
+          && data[field].matches('(?s).*\\S.*')
+          && data[field].size() <= 500);
+    }
+
+    // Compatibility phase: legacy clients may omit both risk fields. Updated
+    // clients must provide the matching event type and server timestamp.
+    function optionalRiskEventIsValid(eventType, previousStatus) {
+      let data = request.resource.data;
+      let hasType = data.keys().hasAny(["riskEventType"]);
+      let hasAt = data.keys().hasAny(["riskEventAt"]);
+      return (!hasType && !hasAt)
+        || (hasType && hasAt
+          && data.riskEventType == eventType
+          && data.riskEventAt == request.time
+          && resource.data.status == previousStatus);
+    }
+
+    function accountIsActive(uid) {
+      let userPath = /databases/$(database)/documents/users/$(uid);
+      return !exists(userPath)
+        || get(userPath).data.get("accountStatus", "active") == "active";
+    }
+
+    function isProviderRole(role) {
+      return role in ["onsite-mechanic", "shop-owner", "towing-company", "homegarage"];
+    }
+
+    // Demo activation is a client-initiated simulation. Rules validate a
+    // fixed plan and atomically bind its private history record to the user.
+    function validDemoSubscriptionActivation(uid) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let changed = after.diff(before).affectedKeys();
+      let subscription = after.subscription;
+      let transactionId = subscription.lastTransactionId;
+      let transactionPath = /databases/$(database)/documents/users/$(uid)/demoSubscriptionTransactions/$(transactionId);
+      let previous = before.get("subscription", {});
+      let planDuration = subscription.plan == "monthly" ? duration.value(30, "d") : duration.value(365, "d");
+      let expectedAmount = subscription.plan == "monthly" ? 100 : 1000;
+      return isDocumentOwner(uid)
+        && isProviderRole(before.role)
+        && after.uid == before.uid && after.role == before.role
+        && changed.hasOnly(["subscription"])
+        && subscription.keys().hasOnly(["status", "plan", "demoAmount", "startedAt", "expiresAt", "lastTransactionId"])
+        && subscription.status == "active"
+        && subscription.plan in ["monthly", "yearly"]
+        && subscription.demoAmount == expectedAmount
+        && subscription.startedAt == request.time
+        && subscription.expiresAt is timestamp
+        && subscription.expiresAt >= request.time + planDuration - duration.value(2, "m")
+        && subscription.expiresAt <= request.time + planDuration + duration.value(2, "m")
+        && subscription.lastTransactionId is string
+        && subscription.lastTransactionId.size() > 0
+        && (!before.keys().hasAny(["subscription"])
+          || !previous.keys().hasAny(["expiresAt"])
+          || previous.expiresAt <= request.time)
+        && existsAfter(transactionPath)
+        && getAfter(transactionPath).data.providerId == uid
+        && getAfter(transactionPath).data.transactionId == transactionId
+        && getAfter(transactionPath).data.plan == subscription.plan
+        && getAfter(transactionPath).data.demoAmount == expectedAmount
+        && getAfter(transactionPath).data.durationDays == (subscription.plan == "monthly" ? 30 : 365)
+        && getAfter(transactionPath).data.startedAt == request.time
+        && getAfter(transactionPath).data.expiresAt == subscription.expiresAt
+        && getAfter(transactionPath).data.createdAt == request.time
+        && getAfter(transactionPath).data.type == (!before.keys().hasAny(["subscription"]) ? "activation" : "renewal")
+        && getAfter(transactionPath).data.label == "demo_only";
+    }
+
+    function validDemoSubscriptionHistoryCreate(uid, transactionId) {
+      let data = request.resource.data;
+      let userPath = /databases/$(database)/documents/users/$(uid);
+      let subscription = getAfter(userPath).data.subscription;
+      let planDuration = data.plan == "monthly" ? duration.value(30, "d") : duration.value(365, "d");
+      let expectedAmount = data.plan == "monthly" ? 100 : 1000;
+      return isDocumentOwner(uid)
+        && isProviderRole(get(userPath).data.role)
+        && data.keys().hasOnly(["providerId", "transactionId", "plan", "demoAmount", "durationDays", "type", "startedAt", "expiresAt", "createdAt", "label"])
+        && data.providerId == uid && data.transactionId == transactionId
+        && data.plan in ["monthly", "yearly"]
+        && data.demoAmount == expectedAmount
+        && data.durationDays == (data.plan == "monthly" ? 30 : 365)
+        && data.type in ["activation", "renewal"]
+        && data.startedAt == request.time
+        && data.expiresAt is timestamp
+        && data.expiresAt >= request.time + planDuration - duration.value(2, "m")
+        && data.expiresAt <= request.time + planDuration + duration.value(2, "m")
+        && data.createdAt == request.time && data.label == "demo_only"
+        && subscription.lastTransactionId == transactionId
+        && subscription.plan == data.plan
+        && subscription.demoAmount == expectedAmount
+        && subscription.startedAt == data.startedAt
+        && subscription.expiresAt == data.expiresAt
+        && subscription.status == "active";
+    }
+
+    function isDocumentOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && request.auth.token.get("admin", false) == true;
+    }
+
+    function listingHiddenAfterReview(uid) {
+      let listing = /databases/$(database)/documents/providerListings/$(uid);
+      return !existsAfter(listing) || getAfter(listing).data.visibility == "inactive";
+    }
+
+    function adminReviewedProfile(path) {
+      return existsAfter(path)
+        && getAfter(path).data.verificationStatus in ["VERIFIED", "REJECTED"]
+        && getAfter(path).data.reviewedAt == request.time
+        && getAfter(path).data.reviewedBy == request.auth.uid;
+    }
+
+    function validAdminListingHide(uid) {
+      let userPath = /databases/$(database)/documents/users/$(uid);
+      let role = resource.data.role;
+      let reviewedRoleProfile = role == "owner"
+        ? adminReviewedProfile(/databases/$(database)/documents/users/$(uid)/ownerProfile/profile)
+        : role == "onsite-mechanic"
+          ? adminReviewedProfile(/databases/$(database)/documents/users/$(uid)/providerProfile/profile)
+          : role == "towing-company"
+            ? adminReviewedProfile(/databases/$(database)/documents/users/$(uid)/towingCompanyProfile/profile)
+            : role == "homegarage"
+              ? adminReviewedProfile(/databases/$(database)/documents/users/$(uid)/homeGarageVerification/profile)
+              : role == "shop-owner"
+                ? (adminReviewedProfile(/databases/$(database)/documents/users/$(uid)/shopVerification/profile)
+                  || adminReviewedProfile(/databases/$(database)/documents/providers/$(uid)))
+                : false;
+      return isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["visibility"])
+        && request.resource.data.visibility == "inactive"
+        && (reviewedRoleProfile
+          || (existsAfter(userPath)
+            && getAfter(userPath).data.accountStatus == "suspended"
+            && getAfter(userPath).data.accountStatusUpdatedAt == request.time
+            && getAfter(userPath).data.accountStatusUpdatedBy == request.auth.uid))
+        ;
+    }
+
+    function providerWasPublicBeforeSuspension(uid, role) {
+      let userPath = /databases/$(database)/documents/users/$(uid);
+      let suspensionPath = /databases/$(database)/documents/providerStatusHistory/$(get(userPath).data.accountStatusNotificationId);
+      return exists(userPath)
+        && get(userPath).data.get("accountStatus", "active") == "suspended"
+        && get(userPath).data.accountStatusNotificationId is string
+        && exists(suspensionPath)
+        && get(suspensionPath).data.providerId == uid
+        && get(suspensionPath).data.role == role
+        && get(suspensionPath).data.newStatus == "suspended"
+        && get(suspensionPath).data.listingVisibilityBeforeSuspension == "active";
+    }
+
+    function adminProviderApprovalIsCurrent(uid, role) {
+      let userPath = /databases/$(database)/documents/users/$(uid);
+      let mechanicPath = /databases/$(database)/documents/users/$(uid)/providerProfile/profile;
+      let towingPath = /databases/$(database)/documents/users/$(uid)/towingCompanyProfile/profile;
+      let garagePath = /databases/$(database)/documents/users/$(uid)/homeGarageVerification/profile;
+      let shopPath = /databases/$(database)/documents/providers/$(uid);
+      let shopVerificationPath = /databases/$(database)/documents/users/$(uid)/shopVerification/profile;
+      return exists(userPath) && get(userPath).data.role == role
+        && (role == "onsite-mechanic"
+          ? exists(mechanicPath) && get(mechanicPath).data.uid == uid
+            && get(mechanicPath).data.role == role && get(mechanicPath).data.verificationStatus == "VERIFIED"
+          : role == "towing-company"
+            ? exists(towingPath) && get(towingPath).data.uid == uid
+              && get(towingPath).data.role == role && get(towingPath).data.verificationStatus == "VERIFIED"
+            : role == "homegarage"
+              ? exists(garagePath) && get(garagePath).data.uid == uid
+                && get(garagePath).data.role == role && get(garagePath).data.verificationStatus == "VERIFIED"
+                && get(garagePath).data.business.name is string
+                && get(garagePath).data.business.name.size() > 0
+              : role == "shop-owner"
+                ? exists(shopPath) && get(shopPath).data.uid == uid
+                  && get(shopPath).data.role == role && get(shopPath).data.verified == true
+                  && exists(shopVerificationPath)
+                  && get(shopVerificationPath).data.uid == uid
+                  && get(shopVerificationPath).data.role == role
+                  && get(shopVerificationPath).data.verificationStatus == "VERIFIED"
+                : false);
+    }
+
+    function validAdminListingRestore(uid) {
+      let userPath = /databases/$(database)/documents/users/$(uid);
+      let listingPath = /databases/$(database)/documents/providerListings/$(uid);
+      let restorePath = /databases/$(database)/documents/providerStatusHistory/$(get(userPath).data.accountStatusNotificationId);
+      let suspensionPath = /databases/$(database)/documents/providerStatusHistory/$(get(restorePath).data.previousStatusNotificationId);
+      let role = resource.data.role;
+      return isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["visibility"])
+        && resource.data.visibility == "inactive"
+        && request.resource.data.visibility == "active"
+        && exists(userPath)
+        && get(userPath).data.accountStatus == "active"
+        && get(userPath).data.accountStatusNotificationId is string
+        && exists(restorePath)
+        && get(restorePath).data.providerId == uid
+        && get(restorePath).data.role == role
+        && get(restorePath).data.previousStatus == "suspended"
+        && get(restorePath).data.newStatus == "active"
+        && get(restorePath).data.listingRestored == false
+        && get(restorePath).data.previousStatusNotificationId is string
+        && exists(suspensionPath)
+        && get(suspensionPath).data.providerId == uid
+        && get(suspensionPath).data.role == role
+        && get(suspensionPath).data.newStatus == "suspended"
+        && get(suspensionPath).data.listingVisibilityBeforeSuspension == "active"
+        && getAfter(listingPath).data.visibility == "active"
+        && adminProviderApprovalIsCurrent(uid, role)
+        && request.resource.data.providerId == uid
+        && request.resource.data.role == role
+        && request.resource.data.category == (role == "onsite-mechanic" ? "Onsite Mechanics"
+          : role == "towing-company" ? "Towing"
+          : role == "homegarage" ? "Parking Lots" : "Auto Shops")
+        && hasExactPublicListingShape()
+        && hasValidProviderControlledFields()
+        && hasValidRoleSpecificServices()
+        && (role != "shop-owner" || validShopListingProfile(uid))
+        && (role != "homegarage" || validHomeGarageListingProfile(uid));
+    }
+
+    function validShopReview(uid) {
+      let shop = request.resource.data;
+      let verification = getAfter(/databases/$(database)/documents/users/$(uid)/shopVerification/profile).data;
+      return validAdminReview(uid, "shop-owner", true)
+        && (shop.verificationStatus == "REJECTED" || (
+          shop.businessName is string && shop.businessName.size() > 0
+          && shop.businessName != "Unnamed Auto Shop"
+          && shop.phone is string && shop.phone.size() > 0
+          && shop.address is string && shop.address.size() > 0
+          && shop.latitude is number && shop.latitude >= -90 && shop.latitude <= 90
+          && shop.longitude is number && shop.longitude >= -180 && shop.longitude <= 180
+          && shop.businessName == verification.business.name
+          && shop.phone == verification.business.phone
+          && shop.address == verification.business.address
+          && shop.latitude == verification.business.latitude
+          && shop.longitude == verification.business.longitude
+          && !(shop.latitude == 0 && shop.longitude == 0)));
+    }
+
+    function validProviderStatusHistory(historyId) {
+      let event = request.resource.data;
+      let account = getAfter(/databases/$(database)/documents/users/$(event.providerId)).data;
+      let listingPath = /databases/$(database)/documents/providerListings/$(event.providerId);
+      return isAdmin()
+        && event.keys().hasOnly(["providerId", "role", "previousStatus", "newStatus", "changedAt", "changedBy", "listingVisibilityBeforeSuspension", "listingRestored", "previousStatusNotificationId"])
+        && event.providerId is string
+        && event.role in ["onsite-mechanic", "shop-owner", "towing-company", "homegarage", "owner"]
+        && event.previousStatus in ["active", "suspended"]
+        && event.newStatus in ["active", "suspended"]
+        && event.newStatus != event.previousStatus
+        && event.changedAt == request.time
+        && event.changedBy == request.auth.uid
+        && account.uid == event.providerId
+        && account.role == event.role
+        && account.accountStatus == event.newStatus
+        && account.accountStatusUpdatedAt == request.time
+        && account.accountStatusUpdatedBy == request.auth.uid
+        && account.accountStatusNotificationId == historyId
+        && (!event.keys().hasAny(["previousStatusNotificationId"])
+          || (event.newStatus == "active" && event.previousStatus == "suspended"
+            && event.previousStatusNotificationId is string
+            && get(/databases/$(database)/documents/users/$(event.providerId)).data.accountStatus == "suspended"
+            && get(/databases/$(database)/documents/users/$(event.providerId)).data.accountStatusNotificationId == event.previousStatusNotificationId
+            && exists(/databases/$(database)/documents/providerStatusHistory/$(event.previousStatusNotificationId))
+            && get(/databases/$(database)/documents/providerStatusHistory/$(event.previousStatusNotificationId)).data.providerId == event.providerId
+            && get(/databases/$(database)/documents/providerStatusHistory/$(event.previousStatusNotificationId)).data.role == event.role
+            && get(/databases/$(database)/documents/providerStatusHistory/$(event.previousStatusNotificationId)).data.newStatus == "suspended"))
+        && (!event.keys().hasAny(["listingVisibilityBeforeSuspension"])
+          || (event.newStatus == "suspended" && event.role != "owner"
+            && event.listingVisibilityBeforeSuspension in ["active", "inactive", "missing"]
+            && (event.listingVisibilityBeforeSuspension == "active"
+              ? exists(listingPath) && get(listingPath).data.visibility == "active"
+              : event.listingVisibilityBeforeSuspension == "inactive"
+                ? (!exists(listingPath) || get(listingPath).data.visibility != "active")
+                : !exists(listingPath))))
+        && (!event.keys().hasAny(["listingRestored"])
+          || (event.newStatus == "active" && event.listingRestored is bool
+            && (!event.listingRestored || (event.role != "owner"
+              && providerWasPublicBeforeSuspension(event.providerId, event.role)
+              && adminProviderApprovalIsCurrent(event.providerId, event.role)
+              && existsAfter(listingPath)
+              && getAfter(listingPath).data.visibility == "active"
+              && getAfter(listingPath).data.role == event.role))));
+    }
+
+    function validAdminListingRestoreHistory(historyId) {
+      let event = resource.data;
+      let after = request.resource.data;
+      let userPath = /databases/$(database)/documents/users/$(event.providerId);
+      let listingPath = /databases/$(database)/documents/providerListings/$(event.providerId);
+      let suspensionPath = /databases/$(database)/documents/providerStatusHistory/$(event.previousStatusNotificationId);
+      return isAdmin()
+        && after.diff(event).affectedKeys().hasOnly(["listingRestored"])
+        && event.listingRestored == false && after.listingRestored == true
+        && event.newStatus == "active" && event.previousStatus == "suspended"
+        && event.providerId is string && event.role != "owner"
+        && get(userPath).data.accountStatus == "active"
+        && get(userPath).data.accountStatusNotificationId == historyId
+        && event.previousStatusNotificationId is string
+        && exists(suspensionPath)
+        && get(suspensionPath).data.providerId == event.providerId
+        && get(suspensionPath).data.role == event.role
+        && get(suspensionPath).data.newStatus == "suspended"
+        && get(suspensionPath).data.listingVisibilityBeforeSuspension == "active"
+        && adminProviderApprovalIsCurrent(event.providerId, event.role)
+        && existsAfter(listingPath)
+        && getAfter(listingPath).data.visibility == "active";
+    }
+
+    function validProviderVerificationHistory() {
+      let event = request.resource.data;
+      return isAdmin()
+        && event.keys().hasOnly(["providerId", "providerName", "role", "decision", "reviewedAt", "reviewedBy"])
+        && event.providerId is string
+        && event.providerName is string
+        && event.role in ["onsite-mechanic", "shop-owner", "towing-company", "homegarage", "owner"]
+        && event.decision in ["VERIFIED", "REJECTED"]
+        && event.reviewedAt == request.time
+        && event.reviewedBy == request.auth.uid
+        && ((event.role == "owner"
+            && existsAfter(/databases/$(database)/documents/users/$(event.providerId)/ownerProfile/profile)
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/ownerProfile/profile).data.verificationStatus == event.decision
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/ownerProfile/profile).data.reviewedAt == request.time
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/ownerProfile/profile).data.reviewedBy == request.auth.uid)
+          || (event.role == "onsite-mechanic"
+            && existsAfter(/databases/$(database)/documents/users/$(event.providerId)/providerProfile/profile)
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/providerProfile/profile).data.verificationStatus == event.decision
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/providerProfile/profile).data.reviewedAt == request.time
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/providerProfile/profile).data.reviewedBy == request.auth.uid)
+          || (event.role == "towing-company"
+            && existsAfter(/databases/$(database)/documents/users/$(event.providerId)/towingCompanyProfile/profile)
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/towingCompanyProfile/profile).data.verificationStatus == event.decision
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/towingCompanyProfile/profile).data.reviewedAt == request.time
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/towingCompanyProfile/profile).data.reviewedBy == request.auth.uid)
+          || (event.role == "shop-owner"
+            && existsAfter(/databases/$(database)/documents/providers/$(event.providerId))
+            && getAfter(/databases/$(database)/documents/providers/$(event.providerId)).data.verificationStatus == event.decision
+            && getAfter(/databases/$(database)/documents/providers/$(event.providerId)).data.reviewedAt == request.time
+            && getAfter(/databases/$(database)/documents/providers/$(event.providerId)).data.reviewedBy == request.auth.uid)
+          || (event.role == "homegarage"
+            && existsAfter(/databases/$(database)/documents/users/$(event.providerId)/homeGarageVerification/profile)
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/homeGarageVerification/profile).data.verificationStatus == event.decision
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/homeGarageVerification/profile).data.reviewedAt == request.time
+            && getAfter(/databases/$(database)/documents/users/$(event.providerId)/homeGarageVerification/profile).data.reviewedBy == request.auth.uid));
+    }
+
+    function validAdminAccountStatusNotification(uid, notificationId) {
+      let event = request.resource.data;
+      let userPath = /databases/$(database)/documents/users/$(uid);
+      return isAdmin()
+        && event.keys().hasOnly([
+          "notificationId", "providerId", "providerRole", "status", "previousStatus", "title", "message", "reason",
+          "isRead", "readAt", "createdAt", "updatedAt"
+        ])
+        && event.notificationId == notificationId
+        && event.providerId == uid
+        && event.providerRole in ["onsite-mechanic", "shop-owner", "towing-company", "homegarage", "owner"]
+        && event.status in ["SUSPENDED", "ACTIVE"]
+        && (!event.keys().hasAny(["previousStatus"])
+          || event.previousStatus == null
+          || (event.previousStatus is string && event.previousStatus.size() <= 20))
+        && event.title is string && event.message is string
+        && (event.reason == null || (event.reason is string && event.reason.size() <= 500))
+        && event.isRead == false && event.readAt == null
+        && event.createdAt == request.time && event.updatedAt == request.time
+        && get(userPath).data.role == event.providerRole
+        && get(userPath).data.get("accountStatus", "active") != (event.status == "SUSPENDED" ? "suspended" : "active")
+        && getAfter(userPath).data.role == event.providerRole
+        && getAfter(userPath).data.accountStatus == (event.status == "SUSPENDED" ? "suspended" : "active")
+        && getAfter(userPath).data.accountStatusUpdatedAt == request.time
+        && getAfter(userPath).data.accountStatusUpdatedBy == request.auth.uid
+        && getAfter(userPath).data.accountStatusNotificationId == notificationId;
+    }
+
+    function validAdminVerificationNotification(uid, notificationId) {
+      let event = request.resource.data;
+      let profilePath = event.providerRole == "owner"
+        ? /databases/$(database)/documents/users/$(uid)/ownerProfile/profile
+        : event.providerRole == "onsite-mechanic"
+          ? /databases/$(database)/documents/users/$(uid)/providerProfile/profile
+          : event.providerRole == "towing-company"
+            ? /databases/$(database)/documents/users/$(uid)/towingCompanyProfile/profile
+            : event.providerRole == "homegarage"
+              ? /databases/$(database)/documents/users/$(uid)/homeGarageVerification/profile
+              : /databases/$(database)/documents/providers/$(uid);
+      let beforeProfile = get(profilePath).data;
+      let afterProfile = getAfter(profilePath).data;
+      return isAdmin()
+        && event.keys().hasOnly([
+          "notificationId", "providerId", "providerRole", "status", "previousStatus", "title", "message", "reason",
+          "isRead", "readAt", "createdAt", "updatedAt"
+        ])
+        && event.notificationId == notificationId
+        && event.providerId == uid
+        && event.providerRole in ["onsite-mechanic", "shop-owner", "towing-company", "homegarage", "owner"]
+        && event.status in ["VERIFIED", "REJECTED"]
+        && (!event.keys().hasAny(["previousStatus"])
+          || event.previousStatus == null
+          || (event.previousStatus is string && event.previousStatus.size() <= 20))
+        && event.title is string && event.message is string
+        && (event.reason == null || (event.reason is string && event.reason.size() <= 500))
+        && event.isRead == false && event.readAt == null
+        && event.createdAt == request.time && event.updatedAt == request.time
+        && beforeProfile.get("verificationStatus", "") != event.status
+        && afterProfile.verificationStatus == event.status
+        && afterProfile.reviewedBy == request.auth.uid
+        && afterProfile.reviewedAt == request.time
+        && afterProfile.lastStatusNotificationId == notificationId;
+    }
+
+    function isPendingVerificationSubmission() {
+      return request.resource.data.verificationStatus == "PENDING";
+    }
+
+    function validAdminReview(uid, role, shop) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let notificationPath = /databases/$(database)/documents/users/$(uid)/accountStatusNotifications/$(after.lastStatusNotificationId);
+      return isAdmin()
+        && before.uid == uid && before.role == role
+        && get(/databases/$(database)/documents/users/$(uid)).data.role == role
+        && (before.get("verificationStatus", "") == "PENDING"
+          || (shop && !("verificationStatus" in before) && before.verified == false))
+        && (!shop || before.verified == false)
+        && after.diff(before).affectedKeys().hasOnly(shop
+          ? ["verificationStatus", "reviewedAt", "reviewedBy", "rejectionReason", "verified", "lastStatusNotificationId",
+            "businessName", "phone", "address", "latitude", "longitude"]
+          : ["verificationStatus", "reviewedAt", "reviewedBy", "rejectionReason", "verified", "lastStatusNotificationId"])
+        && (shop || !after.diff(before).affectedKeys().hasAny(["verified"]))
+        && after.verificationStatus in ["VERIFIED", "REJECTED"]
+        && after.reviewedAt == request.time && after.reviewedBy == request.auth.uid
+        && after.lastStatusNotificationId is string
+        && existsAfter(notificationPath)
+        && getAfter(notificationPath).data.status == after.verificationStatus
+        && getAfter(notificationPath).data.providerId == uid
+        && getAfter(notificationPath).data.providerRole == role
+        && ((after.verificationStatus == "VERIFIED" && after.rejectionReason == "")
+          || (after.verificationStatus == "REJECTED" && after.rejectionReason is string && after.rejectionReason.size() >= 5 && after.rejectionReason.size() <= 500))
+        && (!shop || after.verified == (after.verificationStatus == "VERIFIED"))
+        && listingHiddenAfterReview(uid);
+    }
+
+    function validAdminAccountStatus(uid) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let notificationPath = /databases/$(database)/documents/users/$(uid)/accountStatusNotifications/$(after.accountStatusNotificationId);
+      return isAdmin()
+        && before.uid == uid
+        && before.role in ["onsite-mechanic", "shop-owner", "towing-company", "homegarage", "owner"]
+        && after.role == before.role && after.uid == before.uid
+        && after.diff(before).affectedKeys().hasOnly(["accountStatus", "accountStatusUpdatedAt", "accountStatusUpdatedBy", "accountStatusNotificationId"])
+        && after.accountStatus in ["active", "suspended"]
+        && after.accountStatus != before.get("accountStatus", "active")
+        && after.accountStatusUpdatedAt == request.time
+        && after.accountStatusUpdatedBy == request.auth.uid
+        && after.accountStatusNotificationId is string
+        && existsAfter(notificationPath)
+        && getAfter(notificationPath).data.status == (after.accountStatus == "suspended" ? "SUSPENDED" : "ACTIVE")
+        && getAfter(notificationPath).data.providerId == uid
+        && getAfter(notificationPath).data.providerRole == before.role;
+    }
+
+    function verifiedMechanic(uid) {
+      let profilePath = /databases/$(database)/documents/users/$(uid)/providerProfile/profile;
+      return exists(profilePath)
+        && get(profilePath).data.uid == request.auth.uid
+        && get(profilePath).data.role == "onsite-mechanic"
+        && get(profilePath).data.verificationStatus == "VERIFIED";
+    }
+
+    function verifiedTowingCompany(uid) {
+      let profilePath = /databases/$(database)/documents/users/$(uid)/towingCompanyProfile/profile;
+      return exists(profilePath)
+        && get(profilePath).data.uid == request.auth.uid
+        && get(profilePath).data.role == "towing-company"
+        && get(profilePath).data.verificationStatus == "VERIFIED";
+    }
+
+    function verifiedHomeGarage(uid) {
+      let profilePath = /databases/$(database)/documents/users/$(uid)/homeGarageVerification/profile;
+      return exists(profilePath)
+        && get(profilePath).data.uid == request.auth.uid
+        && get(profilePath).data.role == "homegarage"
+        && get(profilePath).data.verificationStatus == "VERIFIED";
+    }
+
+    function approvedHomeGarage(uid) {
+      let profilePath = /databases/$(database)/documents/users/$(uid)/homeGarageVerification/profile;
+      return exists(profilePath)
+        && get(profilePath).data.uid == uid
+        && get(profilePath).data.role == "homegarage"
+        && get(profilePath).data.verificationStatus == "VERIFIED";
+    }
+
+    function hasExactPublicListingShape() {
+      return request.resource.data.keys().hasOnly([
+          "providerId", "role", "category", "businessName", "location",
+          "availability", "visibility", "ratingSummary", "services",
+          "vehicleTypes", "serviceAreaLabel", "description", "startingPrice", "operatingHours",
+          "emergencyServiceAvailable", "acceptsScheduledBookings", "photoUrls", "hoursType", "is24Hours", "weeklyHours", "totalSlots", "availableSlots", "contactPhone", "mapSubscriptionExpiresAt"
+        ])
+        && request.resource.data.location.keys().hasOnly(["latitude", "longitude"])
+        && request.resource.data.ratingSummary.keys().hasOnly(["average", "count"]);
+    }
+
+    function hasValidProviderControlledFields() {
+      let latitude = request.resource.data.location.latitude;
+      let longitude = request.resource.data.location.longitude;
+      return request.resource.data.businessName is string
+        && request.resource.data.businessName.size() > 0
+        && request.resource.data.businessName.size() <= 120
+        && latitude is number
+        && latitude >= -90
+        && latitude <= 90
+        && longitude is number
+        && longitude >= -180
+        && longitude <= 180
+        && !(latitude == 0 && longitude == 0)
+        && request.resource.data.availability in ["available", "busy", "offline"]
+        && request.resource.data.serviceAreaLabel is string
+        && request.resource.data.serviceAreaLabel.size() >= 2
+        && request.resource.data.serviceAreaLabel.size() <= 120
+        && request.resource.data.description is string
+        && request.resource.data.description.size() <= 600
+        && (!request.resource.data.keys().hasAny(["contactPhone"])
+          || (request.resource.data.contactPhone is string
+            && (request.resource.data.contactPhone.size() == 0
+              || (request.resource.data.contactPhone.size() >= 7
+                && request.resource.data.contactPhone.size() <= 30))))
+        && request.resource.data.operatingHours is string
+        && request.resource.data.operatingHours.size() >= 2
+        && request.resource.data.operatingHours.size() <= 200
+        && request.resource.data.services is list
+        && request.resource.data.services.size() >= 1
+        && ((request.resource.data.role == "shop-owner"
+              && request.resource.data.services.size() <= 7)
+          || (request.resource.data.role != "shop-owner"
+              && request.resource.data.services.size() <= 6))
+        && request.resource.data.vehicleTypes is list
+        && request.resource.data.vehicleTypes.size() >= 1
+        && request.resource.data.vehicleTypes.size() <= 6
+        && request.resource.data.vehicleTypes.hasOnly([
+          "Car", "Cars", "SUV", "SUVs", "Pickup Truck", "Pickup Trucks",
+          "Van", "Vans", "Motorcycle", "Motorcycles", "Truck"
+        ])
+        && (request.resource.data.startingPrice == null
+          || (request.resource.data.startingPrice is number
+            && request.resource.data.startingPrice >= 0
+            && request.resource.data.startingPrice <= 1000000))
+        && request.resource.data.emergencyServiceAvailable is bool
+        && (!request.resource.data.keys().hasAny(["acceptsScheduledBookings"])
+          || request.resource.data.acceptsScheduledBookings is bool)
+        && (!request.resource.data.keys().hasAny(["photoUrls"])
+          || (request.resource.data.photoUrls is list
+            && request.resource.data.photoUrls.size() <= 3))
+        && (request.resource.data.role != "shop-owner"
+          || ((!request.resource.data.keys().hasAny(["hoursType", "is24Hours", "weeklyHours"]))
+            || (request.resource.data.hoursType in ["24_7", "same_daily", "weekly"]
+              && request.resource.data.is24Hours is bool
+              && request.resource.data.is24Hours == (request.resource.data.hoursType == "24_7")
+              && request.resource.data.weeklyHours is list
+              && request.resource.data.weeklyHours.size() == 7
+              && request.resource.data.weeklyHours[0].day == "Monday"
+              && request.resource.data.weeklyHours[1].day == "Tuesday"
+              && request.resource.data.weeklyHours[2].day == "Wednesday"
+              && request.resource.data.weeklyHours[3].day == "Thursday"
+              && request.resource.data.weeklyHours[4].day == "Friday"
+              && request.resource.data.weeklyHours[5].day == "Saturday"
+              && request.resource.data.weeklyHours[6].day == "Sunday")))
+        && (request.resource.data.role != "homegarage"
+          || ((!request.resource.data.keys().hasAny(["totalSlots"])
+              && !request.resource.data.keys().hasAny(["availableSlots"]))
+            || (request.resource.data.totalSlots is int
+              && request.resource.data.totalSlots >= 1
+              && request.resource.data.totalSlots <= 500
+              && request.resource.data.availableSlots is int
+              && request.resource.data.availableSlots >= 0
+              && request.resource.data.availableSlots <= request.resource.data.totalSlots)));
+    }
+
+    function hasFixedMapCompatibilityFields(uid) {
+      return request.resource.data.providerId == uid
+        && request.resource.data.visibility == "active"
+        && request.resource.data.ratingSummary.average == 0
+        && request.resource.data.ratingSummary.count == 0
+        ;
+    }
+
+    function hasValidRoleSpecificServices() {
+      return request.resource.data.role == "onsite-mechanic"
+        ? request.resource.data.services.hasOnly([
+            "Engine Diagnostics", "Battery Replacement", "Brake Repair",
+            "Tire Replacement", "Electrical Repair", "Air Conditioning"
+          ])
+        : request.resource.data.role == "shop-owner"
+          ? request.resource.data.services.hasOnly([
+            "Oil change", "Brake service", "Engine repair", "Battery service",
+            "Tire service", "Air-conditioning service", "Preventive maintenance"
+          ])
+          : request.resource.data.role == "towing-company"
+            ? request.resource.data.services.hasOnly([
+            "Flatbed Towing", "Wheel-Lift Towing", "Emergency Roadside Assistance",
+            "Accident Recovery", "Motorcycle Towing"
+          ])
+          : request.resource.data.role == "homegarage"
+              ? request.resource.data.services.hasOnly([
+                "Oil change", "Brake service", "Engine repair", "Battery service",
+                "Tire service", "Air-conditioning service"
+              ])
+              : false;
+    }
+
+    function hasVerifiedRoleAndCategory(uid) {
+      return request.resource.data.role == "onsite-mechanic"
+        ? request.resource.data.category == "Onsite Mechanics" && verifiedMechanic(uid)
+        : request.resource.data.role == "towing-company"
+          ? request.resource.data.category == "Towing" && verifiedTowingCompany(uid)
+          : request.resource.data.role == "shop-owner"
+            ? request.resource.data.category == "Auto Shops" && verifiedShop(uid) && validShopListingProfile(uid)
+            : request.resource.data.role == "homegarage"
+              ? request.resource.data.category == "Parking Lots"
+                && get(/databases/$(database)/documents/users/$(uid)).data.role == "homegarage"
+                && verifiedHomeGarage(uid) && validHomeGarageListingProfile(uid)
+              : false;
+    }
+
+    function validPublicListingUpdate(uid) {
+      let role = resource.data.role;
+      return signedIn()
+        && request.auth.uid == uid
+        && resource.data.providerId == uid
+        && request.resource.data.providerId == uid
+        && request.resource.data.role == role
+        && resource.data.category == request.resource.data.category
+        && request.resource.data.ratingSummary == resource.data.ratingSummary
+        && request.resource.data.visibility == "active"
+        && hasValidProviderControlledFields()
+        && hasValidRoleSpecificServices()
+        && hasVerifiedRoleAndCategory(uid);
+    }
+    function validPublicListingWrite(uid) {
+      return signedIn()
+        && request.auth.uid == uid
+        && hasExactPublicListingShape()
+        && hasValidProviderControlledFields()
+        && hasFixedMapCompatibilityFields(uid)
+        && hasValidRoleSpecificServices()
+        && hasVerifiedRoleAndCategory(uid);
+    }
+
+    function validPublicListingCreate(uid) {
+      return validPublicListingWrite(uid)
+        && (!request.resource.data.keys().hasAny(["mapSubscriptionExpiresAt"])
+          || mapSubscriptionProjectionMatchesPrivateExpiry(uid))
+        && (!request.resource.data.keys().hasAny(["contactPhone"])
+          || request.resource.data.contactPhone == "")
+        && (request.resource.data.role != "shop-owner"
+          || (request.resource.data.keys().hasAll(["photoUrls", "hoursType", "is24Hours", "weeklyHours"])
+            && request.resource.data.photoUrls is list
+            && request.resource.data.hoursType in ["24_7", "same_daily", "weekly"]
+            && request.resource.data.is24Hours is bool
+            && request.resource.data.weeklyHours is list));
+    }
+
+    function verifiedVehicleOwner(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data.role == "owner"
+        && get(/databases/$(database)/documents/users/$(uid)/ownerProfile/profile).data.verificationStatus == "VERIFIED";
+    }
+
+    function validBookingBase() {
+      let booking = request.resource.data;
+      return signedIn()
+        && verifiedVehicleOwner(request.auth.uid)
+        && booking.customerId == request.auth.uid
+        && booking.customerId is string
+        && booking.providerId is string
+        && booking.providerId != request.auth.uid
+        && booking.customerName is string
+        && booking.customerName.size() > 0
+        && booking.customerName.size() <= 120
+        && booking.customerEmail is string
+        && booking.customerEmail.size() <= 254
+        // Towing validates providerName against the active listing below; avoid duplicate shape checks here.
+        && (booking.bookingType == "towing-company"
+          ? (booking.customerPhone is string
+            && booking.customerPhone.size() > 0
+            && booking.customerPhone.size() <= 30
+            && booking.customerPhone == get(/databases/$(database)/documents/users/$(request.auth.uid)/ownerProfile/profile).data.personal.phone)
+          : (!booking.keys().hasAny(["customerPhone"])
+            || (booking.customerPhone is string && booking.customerPhone.size() <= 30)))
+        && (!booking.keys().hasAny(["customerAddress"])
+          || (booking.customerAddress is string
+            && booking.customerAddress.size() <= 300))
+        && (booking.bookingType == "towing-company"
+          || (booking.providerName is string
+            && booking.providerName.size() > 0
+            && booking.providerName.size() <= 120))
+        && booking.vehicleId is string
+        && booking.vehicleId.size() > 0
+        && booking.vehicle is string
+        && booking.vehicle.size() > 0
+        && booking.vehicle.size() <= 120
+        && booking.vehicleYear is int
+        && booking.vehicleYear >= 1900
+        && booking.vehicleYear <= 2100
+        && booking.vehiclePlate is string
+        && booking.vehiclePlate.size() <= 30
+        && booking.latitude is number
+        && booking.latitude >= -90
+        && booking.latitude <= 90
+        && booking.longitude is number
+        && booking.longitude >= -180
+        && booking.longitude <= 180
+        && !(booking.latitude == 0 && booking.longitude == 0)
+        && booking.notes is string
+        && booking.notes.size() <= 1000
+        && booking.startingPrice is string
+        && booking.startingPrice.size() <= 60
+        && booking.status == "pending"
+        && booking.createdAt == request.time
+        && booking.updatedAt == request.time;
+    }
+
+    function validBookingProvider() {
+      let listing = get(/databases/$(database)/documents/providerListings/$(request.resource.data.providerId));
+      return listing.data.providerId == request.resource.data.providerId
+        && listing.data.businessName == request.resource.data.providerName
+        && listing.data.visibility == "active"
+        && listing.data.role == request.resource.data.bookingType
+        && validBookingTiming(listing.data);
+    }
+
+    // Towing evaluates its listing binding and timing from the same read used
+    // by its route-coordinate checks below.
+    function validTowingBookingProvider() {
+      let booking = request.resource.data;
+      let listing = get(/databases/$(database)/documents/providerListings/$(booking.providerId)).data;
+      return listing.providerId == booking.providerId
+        && listing.businessName == booking.providerName
+        && listing.visibility == "active"
+        && listing.role == "towing-company"
+        && validBookingTiming(listing)
+        && validTowingBooking(listing);
+    }
+
+    function validBookingTiming(listing) {
+      let booking = request.resource.data;
+      let scheduled = booking.timingMode == "scheduled";
+      return booking.timingMode in ["now", "scheduled"]
+        && booking.urgency in ["standard", "emergency"]
+        && ((scheduled
+          && booking.urgency == "standard"
+          && listing.get("acceptsScheduledBookings", false) == true
+          && booking.scheduledAt is timestamp
+          && booking.scheduledAt > request.time
+          && booking.scheduledAt.toMillis() % 3600000 == 0)
+          || (!scheduled
+            && !booking.keys().hasAny(["scheduledAt"])
+            && listing.availability == "available"
+            && (booking.urgency == "standard"
+              || (booking.urgency == "emergency" && listing.emergencyServiceAvailable == true))));
+    }
+
+    function scheduleReservationPath(booking) {
+      return /databases/$(database)/documents/providerScheduleReservations/$(booking.providerId + "_" + string(booking.scheduledAt.toMillis()));
+    }
+
+    function reservationClaimedFor(bookingId, booking) {
+      return booking.get("timingMode", "now") != "scheduled"
+        || (existsAfter(scheduleReservationPath(booking))
+          && getAfter(scheduleReservationPath(booking)).data.bookingId == bookingId
+          && getAfter(scheduleReservationPath(booking)).data.providerId == booking.providerId
+          && getAfter(scheduleReservationPath(booking)).data.scheduledAt == booking.scheduledAt);
+    }
+
+    function reservationReleasedFor(booking) {
+      return booking.get("timingMode", "now") != "scheduled"
+        || !existsAfter(scheduleReservationPath(booking));
+    }
+
+    function validCustomerNotificationCreate(uid, notificationId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      let previousBooking = get(bookingPath).data;
+      let updatedBooking = getAfter(bookingPath).data;
+      return signedIn()
+        && request.resource.data.keys().hasOnly([
+          "customerId", "bookingId", "bookingType", "providerId", "providerName",
+          "status", "title", "message", "isRead", "readAt", "createdAt", "updatedAt"
+        ])
+        && request.resource.data.customerId == uid
+        && request.resource.data.bookingId is string
+        && request.resource.data.bookingType in ["onsite-mechanic", "towing-company", "shop-owner", "homegarage"]
+        && request.resource.data.providerId == updatedBooking.providerId
+        && request.resource.data.providerName is string
+        && request.resource.data.providerName.size() <= 120
+        && request.resource.data.status is string
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 100
+        && request.resource.data.message is string
+        && request.resource.data.message.size() <= 300
+        && request.resource.data.isRead == false
+        && request.resource.data.readAt == null
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && (notificationId == request.resource.data.bookingId
+          || (request.resource.data.bookingType == "homegarage"
+            && notificationId == request.resource.data.bookingId + "_assessment"))
+        && exists(bookingPath)
+        && existsAfter(bookingPath)
+        && previousBooking.customerId == uid
+        && previousBooking.providerId == updatedBooking.providerId
+        && (previousBooking.status != request.resource.data.status
+          || (request.resource.data.bookingType == "homegarage"
+            && notificationId == request.resource.data.bookingId + "_assessment"
+            && previousBooking.status == "accepted"
+            && updatedBooking.status == "accepted"
+            && updatedBooking.assessmentPrice is number))
+        && updatedBooking.customerId == uid
+        && updatedBooking.providerId == request.resource.data.providerId
+        && updatedBooking.providerName == request.resource.data.providerName
+        && updatedBooking.bookingType == request.resource.data.bookingType
+        && updatedBooking.status == request.resource.data.status
+        && (request.auth.uid == updatedBooking.providerId
+          || (request.auth.uid == uid
+            && request.resource.data.bookingType in ["onsite-mechanic", "towing-company", "shop-owner", "homegarage"]
+            && previousBooking.status in ["pending", "accepted"]
+            && updatedBooking.status == "cancelled"));
+    }
+
+    function validCustomerNotificationUpdate(uid, notificationId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      let previousBooking = get(bookingPath).data;
+      let updatedBooking = getAfter(bookingPath).data;
+      return signedIn()
+        && resource.data.customerId == uid
+        && request.resource.data.customerId == uid
+        && request.resource.data.bookingId is string
+        && request.resource.data.bookingId == resource.data.bookingId
+        && (notificationId == request.resource.data.bookingId
+          || (request.resource.data.bookingType == "homegarage"
+            && notificationId == request.resource.data.bookingId + "_assessment"))
+        && request.resource.data.bookingType == resource.data.bookingType
+        && request.resource.data.providerId == resource.data.providerId
+        && request.resource.data.providerName == resource.data.providerName
+        && request.resource.data.bookingType in ["onsite-mechanic", "towing-company", "shop-owner", "homegarage"]
+        && request.resource.data.status is string
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 100
+        && request.resource.data.message is string
+        && request.resource.data.message.size() <= 300
+        && request.resource.data.isRead == false
+        && request.resource.data.readAt == null
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "status", "title", "message", "isRead", "readAt", "createdAt", "updatedAt"
+        ])
+        && exists(bookingPath)
+        && existsAfter(bookingPath)
+        && previousBooking.customerId == uid
+        && previousBooking.providerId == updatedBooking.providerId
+        && (previousBooking.status != request.resource.data.status
+          || (request.resource.data.bookingType == "homegarage"
+            && notificationId == request.resource.data.bookingId + "_assessment"
+            && previousBooking.status == "accepted"
+            && updatedBooking.status == "accepted"
+            && updatedBooking.assessmentPrice is number))
+        && updatedBooking.customerId == uid
+        && updatedBooking.providerId == request.resource.data.providerId
+        && updatedBooking.providerName == request.resource.data.providerName
+        && updatedBooking.bookingType == request.resource.data.bookingType
+        && updatedBooking.status == request.resource.data.status
+        && (request.auth.uid == updatedBooking.providerId
+          || (request.auth.uid == uid
+            && request.resource.data.bookingType in ["onsite-mechanic", "towing-company", "shop-owner", "homegarage"]
+            && previousBooking.status in ["pending", "accepted"]
+            && updatedBooking.status == "cancelled"));
+    }
+
+    function validMechanicNotificationCreate(uid, notificationId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      let updatedBooking = getAfter(bookingPath).data;
+      return signedIn()
+        && request.resource.data.keys().hasOnly([
+          "bookingId", "providerId", "customerId", "customerName", "vehicle", "status",
+          "title", "message", "isRead", "readAt", "createdAt", "updatedAt"
+        ])
+        && request.resource.data.bookingId is string
+        && notificationId == request.resource.data.bookingId
+        && request.resource.data.providerId == uid
+        && request.resource.data.customerId == updatedBooking.customerId
+        && request.resource.data.customerName == updatedBooking.customerName
+        && request.resource.data.vehicle == updatedBooking.vehicle
+        && request.resource.data.status == updatedBooking.status
+        && updatedBooking.providerId == uid
+        && updatedBooking.bookingType == "onsite-mechanic"
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 100
+        && request.resource.data.message is string
+        && request.resource.data.message.size() <= 300
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && existsAfter(bookingPath)
+        && ((request.resource.data.isRead == false
+            && request.resource.data.readAt == null
+            && !exists(bookingPath)
+            && request.auth.uid == updatedBooking.customerId
+            && updatedBooking.status == "pending"
+            && request.resource.data.title == "New service request")
+          || (exists(bookingPath)
+            && get(bookingPath).data.status != updatedBooking.status
+            && ((request.auth.uid == uid
+                && request.resource.data.isRead == true
+                && request.resource.data.readAt == request.time
+                && request.resource.data.title == "Request status updated")
+              || (request.auth.uid == updatedBooking.customerId
+                && get(bookingPath).data.status in ["pending", "accepted"]
+                && updatedBooking.status == "cancelled"
+                && request.resource.data.isRead == false
+                && request.resource.data.readAt == null
+                && request.resource.data.title == "Customer cancelled request"))));
+    }
+
+    function validMechanicNotificationUpdate(uid, notificationId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      let previousBooking = get(bookingPath).data;
+      let updatedBooking = getAfter(bookingPath).data;
+      return signedIn()
+        && resource.data.bookingId == request.resource.data.bookingId
+        && request.resource.data.bookingId is string
+        && notificationId == request.resource.data.bookingId
+        && resource.data.providerId == uid
+        && request.resource.data.providerId == uid
+        && request.resource.data.customerId == resource.data.customerId
+        && request.resource.data.customerName == resource.data.customerName
+        && request.resource.data.vehicle == resource.data.vehicle
+        && request.resource.data.customerId == updatedBooking.customerId
+        && request.resource.data.customerName == updatedBooking.customerName
+        && request.resource.data.vehicle == updatedBooking.vehicle
+        && request.resource.data.status == updatedBooking.status
+        && updatedBooking.providerId == uid
+        && updatedBooking.bookingType == "onsite-mechanic"
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 100
+        && request.resource.data.message is string
+        && request.resource.data.message.size() <= 300
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "status", "title", "message", "isRead", "readAt", "createdAt", "updatedAt"
+        ])
+        && previousBooking.customerId == resource.data.customerId
+        && previousBooking.providerId == uid
+        && previousBooking.status != updatedBooking.status
+        && updatedBooking.customerId == resource.data.customerId
+        && updatedBooking.status == request.resource.data.status
+        && ((request.auth.uid == uid
+            && request.resource.data.isRead == true
+            && request.resource.data.readAt == request.time
+            && request.resource.data.title == "Request status updated")
+          || (request.auth.uid == resource.data.customerId
+            && previousBooking.status in ["pending", "accepted"]
+            && updatedBooking.status == "cancelled"
+            && request.resource.data.isRead == false
+            && request.resource.data.readAt == null
+            && request.resource.data.title == "Customer cancelled request"));
+    }
+
+    function validTowingNotificationCreate(uid, notificationId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      let updatedBooking = getAfter(bookingPath).data;
+      return signedIn()
+        && request.resource.data.keys().hasOnly([
+          "bookingId", "providerId", "customerId", "customerName", "vehicle",
+          "pickupLocation", "destination", "status", "title", "message",
+          "isRead", "readAt", "createdAt", "updatedAt"
+        ])
+        && request.resource.data.bookingId is string
+        && notificationId == request.resource.data.bookingId
+        && request.resource.data.providerId == uid
+        && request.resource.data.customerId == updatedBooking.customerId
+        && request.resource.data.customerName == updatedBooking.customerName
+        && request.resource.data.vehicle == updatedBooking.vehicle
+        && request.resource.data.pickupLocation == updatedBooking.pickupLocation
+        && request.resource.data.destination == updatedBooking.destination
+        && request.resource.data.status == updatedBooking.status
+        && updatedBooking.providerId == uid
+        && updatedBooking.bookingType == "towing-company"
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 100
+        && request.resource.data.message is string
+        && request.resource.data.message.size() <= 300
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && existsAfter(bookingPath)
+        && ((request.auth.uid == updatedBooking.customerId
+            && !exists(bookingPath)
+            && updatedBooking.status == "pending"
+            && request.resource.data.status == "pending"
+            && request.resource.data.title == "New towing request"
+            && request.resource.data.isRead == false
+            && request.resource.data.readAt == null)
+          || (request.auth.uid == updatedBooking.customerId
+            && exists(bookingPath)
+            && get(bookingPath).data.customerId == request.auth.uid
+            && get(bookingPath).data.status in ["pending", "accepted"]
+            && updatedBooking.status == "cancelled"
+            && request.resource.data.status == "cancelled"
+            && request.resource.data.title == "Customer cancelled request"
+            && request.resource.data.isRead == false
+            && request.resource.data.readAt == null));
+    }
+
+    function validTowingNotificationUpdate(uid, notificationId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      let previousBooking = get(bookingPath).data;
+      let updatedBooking = getAfter(bookingPath).data;
+      return signedIn()
+        && resource.data.bookingId == request.resource.data.bookingId
+        && request.resource.data.bookingId is string
+        && notificationId == request.resource.data.bookingId
+        && resource.data.providerId == uid
+        && request.resource.data.providerId == uid
+        && request.resource.data.customerId == resource.data.customerId
+        && request.resource.data.customerName == resource.data.customerName
+        && request.resource.data.vehicle == resource.data.vehicle
+        && request.resource.data.pickupLocation == resource.data.pickupLocation
+        && request.resource.data.destination == resource.data.destination
+        && request.resource.data.status == updatedBooking.status
+        && updatedBooking.providerId == uid
+        && updatedBooking.bookingType == "towing-company"
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 100
+        && request.resource.data.message is string
+        && request.resource.data.message.size() <= 300
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "bookingId", "providerId", "customerId", "customerName", "vehicle",
+          "pickupLocation", "destination", "status", "title", "message",
+          "isRead", "readAt", "createdAt", "updatedAt"
+        ])
+        && previousBooking.customerId == resource.data.customerId
+        && previousBooking.providerId == uid
+        && previousBooking.status != updatedBooking.status
+        && updatedBooking.customerId == resource.data.customerId
+        && ((request.auth.uid == uid
+            && request.resource.data.isRead == true
+            && request.resource.data.readAt == request.time
+            && request.resource.data.title == "Request status updated")
+          || (request.auth.uid == resource.data.customerId
+            && previousBooking.status in ["pending", "accepted"]
+            && updatedBooking.status == "cancelled"
+            && request.resource.data.isRead == false
+            && request.resource.data.readAt == null
+            && request.resource.data.title == "Customer cancelled request"));
+    }
+
+    function validShopNotificationCreate(uid, notificationId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      let booking = getAfter(bookingPath).data;
+      return signedIn()
+        && request.resource.data.keys().hasOnly([
+          "bookingId", "providerId", "customerId", "customerName", "vehicle", "problem",
+          "status", "title", "message", "isRead", "readAt", "createdAt", "updatedAt"
+        ])
+        && request.resource.data.bookingId is string
+        && notificationId == request.resource.data.bookingId
+        && request.resource.data.providerId == uid
+        && request.resource.data.customerId == booking.customerId
+        && request.resource.data.customerName == booking.customerName
+        && request.resource.data.vehicle == booking.vehicle
+        && request.resource.data.problem == booking.problem
+        && request.resource.data.status == booking.status
+        && booking.providerId == uid
+        && booking.bookingType == "shop-owner"
+        && request.resource.data.title == "New auto shop request"
+        && request.resource.data.message is string
+        && request.resource.data.message.size() <= 300
+        && request.resource.data.isRead == false
+        && request.resource.data.readAt == null
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && existsAfter(bookingPath)
+        && !exists(bookingPath)
+        && request.auth.uid == booking.customerId
+        && booking.status == "pending";
+    }
+
+    function validHomeGarageNotificationCreate(uid, notificationId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      let booking = getAfter(bookingPath).data;
+      return signedIn()
+        && request.resource.data.keys().hasOnly(["bookingId", "providerId", "customerId", "customerName", "vehicle", "problem", "status", "title", "message", "isRead", "readAt", "createdAt", "updatedAt"])
+        && notificationId == request.resource.data.bookingId
+        && request.resource.data.providerId == uid
+        && request.resource.data.customerId == booking.customerId
+        && request.resource.data.customerName == booking.customerName
+        && request.resource.data.vehicle == booking.vehicle
+        && request.resource.data.problem == booking.problem
+        && (request.resource.data.status == booking.status
+          || (request.resource.data.status == "assessed" && booking.status == "accepted" && booking.assessmentPrice is number))
+        && booking.providerId == uid && booking.bookingType == "homegarage"
+        && request.resource.data.title is string && request.resource.data.title.size() <= 100
+        && request.resource.data.message is string && request.resource.data.message.size() <= 300
+        && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time
+        && existsAfter(bookingPath)
+        && ((request.auth.uid == booking.customerId && !exists(bookingPath)
+            && booking.status == "pending" && request.resource.data.title == "New Home Garage request"
+            && request.resource.data.isRead == false && request.resource.data.readAt == null)
+          || (request.auth.uid == uid && exists(bookingPath)
+            && get(bookingPath).data.status == booking.status
+            && get(bookingPath).data.status == "accepted"
+            && request.resource.data.status == "assessed"
+            && booking.assessmentPrice is number
+            && request.resource.data.title == "Request updated"
+            && request.resource.data.isRead == true && request.resource.data.readAt == request.time)
+          || (request.auth.uid == uid && exists(bookingPath)
+            && get(bookingPath).data.status != booking.status
+            && request.resource.data.title == "Request updated"
+            && request.resource.data.isRead == true && request.resource.data.readAt == request.time)
+          || (request.auth.uid == booking.customerId && exists(bookingPath)
+            && get(bookingPath).data.status in ["pending", "accepted"] && booking.status == "cancelled"
+            && request.resource.data.title == "Customer cancelled request"
+            && request.resource.data.isRead == false && request.resource.data.readAt == null));
+    }
+
+    function validHomeGarageNotificationUpdate(uid, notificationId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      let before = get(bookingPath).data;
+      let after = getAfter(bookingPath).data;
+      return signedIn() && resource.data.providerId == uid
+        && request.resource.data.providerId == uid
+        && notificationId == request.resource.data.bookingId
+        && request.resource.data.bookingId == resource.data.bookingId
+        && request.resource.data.customerId == resource.data.customerId
+        && request.resource.data.customerName == resource.data.customerName
+        && request.resource.data.vehicle == resource.data.vehicle
+        && request.resource.data.problem == resource.data.problem
+        && (request.resource.data.status == after.status
+          || (request.resource.data.status == "assessed" && after.status == "accepted" && after.assessmentPrice is number))
+        && after.providerId == uid && after.bookingType == "homegarage"
+        && request.resource.data.title is string && request.resource.data.title.size() <= 100
+        && request.resource.data.message is string && request.resource.data.message.size() <= 300
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "title", "message", "isRead", "readAt", "createdAt", "updatedAt"])
+        && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time
+        && ((request.auth.uid == uid && after.status == before.status
+            && after.status == "accepted" && request.resource.data.status == "assessed"
+            && after.assessmentPrice is number && request.resource.data.isRead == true
+            && request.resource.data.readAt == request.time && request.resource.data.title == "Request updated")
+          || (request.auth.uid == uid && after.status != before.status
+            && request.resource.data.isRead == true && request.resource.data.readAt == request.time
+            && request.resource.data.title == "Request updated")
+          || (request.auth.uid == resource.data.customerId && before.status in ["pending", "accepted"]
+            && after.status == "cancelled" && request.resource.data.isRead == false
+            && request.resource.data.readAt == null && request.resource.data.title == "Customer cancelled request"));
+    }
+
+    function validShopNotificationUpdate(uid, notificationId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      let before = get(bookingPath).data;
+      let after = getAfter(bookingPath).data;
+      return signedIn()
+        && resource.data.bookingId == request.resource.data.bookingId
+        && notificationId == request.resource.data.bookingId
+        && resource.data.providerId == uid
+        && request.resource.data.providerId == uid
+        && request.resource.data.customerId == resource.data.customerId
+        && request.resource.data.customerName == resource.data.customerName
+        && request.resource.data.vehicle == resource.data.vehicle
+        && request.resource.data.problem == resource.data.problem
+        && request.resource.data.status == after.status
+        && after.providerId == uid
+        && after.bookingType == "shop-owner"
+        && request.resource.data.message is string
+        && request.resource.data.message.size() <= 300
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "status", "title", "message", "isRead", "readAt", "createdAt", "updatedAt"
+        ])
+        && before.customerId == resource.data.customerId
+        && before.providerId == uid
+        && before.status != after.status
+        && after.customerId == resource.data.customerId
+        && request.auth.uid == uid
+        && request.resource.data.isRead == true
+        && request.resource.data.readAt == request.time
+        && request.resource.data.title == "Request status updated";
+    }
+
+    function validMechanicBooking() {
+      return request.resource.data.keys().hasOnly([
+          "bookingType", "customerId", "customerName", "customerEmail", "customerPhone", "customerAddress",
+          "providerId", "providerName", "providerPhone", "vehicleId", "vehicle", "vehicleYear",
+          "vehiclePlate", "latitude", "longitude", "problem", "notes", "startingPrice", "status",
+          "createdAt", "updatedAt", "timingMode", "urgency", "scheduledAt"
+        ])
+        && request.resource.data.bookingType == "onsite-mechanic"
+        && request.resource.data.providerPhone is string
+        && request.resource.data.providerPhone.size() <= 30
+        && request.resource.data.providerPhone == (exists(/databases/$(database)/documents/providerContacts/$(request.resource.data.providerId))
+          ? get(/databases/$(database)/documents/providerContacts/$(request.resource.data.providerId)).data.phone
+          : get(/databases/$(database)/documents/providerListings/$(request.resource.data.providerId)).data.get("contactPhone", ""))
+        && request.resource.data.problem is string
+        && request.resource.data.problem.size() > 0
+        && request.resource.data.problem.size() <= 300;
+    }
+
+    // Shop approval is administrator-controlled on the existing providers profile.
+    function isShopOwner(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data.role == "shop-owner";
+    }
+
+    function verifiedShop(uid) {
+      let shop = getAfter(/databases/$(database)/documents/providers/$(uid)).data;
+      return isShopOwner(uid) && shop.uid == uid && shop.role == "shop-owner" && shop.verified == true;
+    }
+
+    // The administrator's approval remains on the private verification
+    // document. This narrowly permits its owner to copy the exact approved
+    // business fields to the pre-existing providers/{uid} dashboard profile.
+    function approvedShopVerification(uid) {
+      let verificationPath = /databases/$(database)/documents/users/$(uid)/shopVerification/profile;
+      return exists(verificationPath)
+        && get(verificationPath).data.uid == uid
+        && get(verificationPath).data.role == "shop-owner"
+        && get(verificationPath).data.verificationStatus == "VERIFIED";
+    }
+
+    function validApprovedShopProfileSync(uid) {
+      let verification = get(/databases/$(database)/documents/users/$(uid)/shopVerification/profile).data;
+      return approvedShopVerification(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          "businessName", "phone", "address", "latitude", "longitude", "verified"
+        ])
+        && request.resource.data.verified == true
+        && request.resource.data.businessName == verification.business.name
+        && request.resource.data.phone == verification.business.phone
+        && request.resource.data.address == verification.business.address
+        && request.resource.data.latitude == verification.business.latitude
+        && request.resource.data.longitude == verification.business.longitude;
+    }
+
+    function validShopListingProfile(uid) {
+      // The public map pin can differ from the approved business address.
+      // Ownership, verification, availability, and coordinate bounds are
+      // validated separately; never write the private provider profile here.
+      let shop = getAfter(/databases/$(database)/documents/providers/$(uid)).data;
+      return request.resource.data.emergencyServiceAvailable == true
+        && ((shop.status == "open" && request.resource.data.availability == "available")
+          || (shop.status == "closed" && request.resource.data.availability == "offline"));
+    }
+
+    // Existing shop listings may have a non-zero rating summary maintained
+    // by the review workflow. Provider edits must preserve system-owned fields
+    // while still validating all provider-controlled values and shop bindings.
+    function validShopPublicListingUpdate(uid) {
+      let before = resource.data;
+      let after = request.resource.data;
+      return before.providerId == uid
+        && before.role == "shop-owner"
+        && before.category == "Auto Shops"
+        // The caller's changed-field allowlist below already prevents edits
+        // to providerId, role, category, and ratingSummary.
+        && (after.visibility == before.visibility
+          || (after.visibility == "active" && accountIsActive(uid)))
+        && after.location is map
+        && after.location.keys().hasOnly(["latitude", "longitude"])
+        && hasValidProviderControlledFields()
+        && hasValidRoleSpecificServices()
+        && verifiedShop(uid)
+        && validShopListingProfile(uid);
+    }
+
+    // Availability toggles only change one public field. Keep this narrowly
+    // authorized so older approved listings do not need to pass the full
+    // listing creation schema just to sync open/closed state.
+    function validShopAvailabilitySync(uid) {
+      return verifiedShop(uid)
+        && resource.data.providerId == uid
+        && resource.data.role == "shop-owner"
+        && resource.data.category == "Auto Shops"
+        && resource.data.visibility == "active"
+        && accountIsActive(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["availability"])
+        && request.resource.data.availability in ["available", "offline"]
+        && validShopListingProfile(uid);
+    }
+
+    function validMechanicAvailabilitySync(uid) {
+      return accountIsActive(uid)
+        && verifiedMechanic(uid)
+        && resource.data.providerId == uid
+        && resource.data.role == "onsite-mechanic"
+        && resource.data.category == "Onsite Mechanics"
+        && resource.data.visibility == "active"
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["availability"])
+        && request.resource.data.availability in ["available", "offline"];
+    }
+
+    function validHomeGarageAvailabilitySync(uid) {
+      return accountIsActive(uid)
+        && get(/databases/$(database)/documents/users/$(uid)).data.role == "homegarage"
+        && verifiedHomeGarage(uid)
+        && validHomeGarageListingProfile(uid)
+        && resource.data.providerId == uid
+        && resource.data.role == "homegarage"
+        && resource.data.category == "Parking Lots"
+        && resource.data.visibility == "active"
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["availability"])
+        && request.resource.data.availability in ["available", "offline"];
+    }
+
+    function validTowingAvailabilitySync(uid) {
+      return accountIsActive(uid)
+        && verifiedTowingCompany(uid)
+        && resource.data.providerId == uid
+        && resource.data.role == "towing-company"
+        && resource.data.category == "Towing"
+        && resource.data.visibility == "active"
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["availability"])
+        && request.resource.data.availability in ["available", "offline"];
+    }
+    function mapSubscriptionProjectionMatchesPrivateExpiry(uid) {
+      let userPath = /databases/$(database)/documents/users/$(uid);
+      let subscription = get(userPath).data.get("subscription", {});
+      return subscription.status == "active"
+        && subscription.expiresAt is timestamp
+        && request.resource.data.mapSubscriptionExpiresAt is timestamp
+        && request.resource.data.mapSubscriptionExpiresAt == subscription.expiresAt;
+    }
+
+    function validMapSubscriptionProjectionUpdate(uid) {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return isDocumentOwner(uid)
+        && resource.data.providerId == uid
+        && changed.hasOnly(["mapSubscriptionExpiresAt"])
+        && mapSubscriptionProjectionMatchesPrivateExpiry(uid);
+    }
+    function validProviderListingUpdate(uid) {
+      let role = resource.data.role;
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return signedIn()
+        && request.auth.uid == uid
+        && (!changed.hasAny(["contactPhone"]) || request.resource.data.get("contactPhone", "") == "")
+        && (role == "shop-owner"
+          ? (changed.hasOnly(["availability"])
+            ? validShopAvailabilitySync(uid)
+            : changed.hasOnly(["businessName", "location", "availability", "serviceAreaLabel", "description", "contactPhone", "services", "vehicleTypes", "operatingHours", "startingPrice", "emergencyServiceAvailable", "acceptsScheduledBookings", "photoUrls", "hoursType", "is24Hours", "weeklyHours", "visibility"])
+              && validShopPublicListingUpdate(uid))
+          : role == "onsite-mechanic"
+            ? (changed.hasOnly(["availability"])
+              ? validMechanicAvailabilitySync(uid)
+              : changed.hasOnly(["businessName", "location", "availability", "serviceAreaLabel", "description", "contactPhone", "services", "vehicleTypes", "operatingHours", "startingPrice", "emergencyServiceAvailable", "acceptsScheduledBookings", "photoUrls", "hoursType", "is24Hours", "weeklyHours", "totalSlots", "availableSlots", "visibility"])
+                && (!changed.hasAny(["visibility"]) || accountIsActive(uid))
+                && validPublicListingUpdate(uid))
+            : role == "homegarage"
+              ? (changed.hasOnly(["availability"])
+                ? validHomeGarageAvailabilitySync(uid)
+                : changed.hasOnly(["businessName", "location", "availability", "serviceAreaLabel", "description", "contactPhone", "services", "vehicleTypes", "operatingHours", "startingPrice", "emergencyServiceAvailable", "acceptsScheduledBookings", "photoUrls", "hoursType", "is24Hours", "weeklyHours", "totalSlots", "availableSlots", "visibility"])
+                  && (!changed.hasAny(["visibility"]) || accountIsActive(uid))
+                  && validPublicListingUpdate(uid))
+              : role == "towing-company"
+                ? (changed.hasOnly(["availability"])
+                  ? validTowingAvailabilitySync(uid)
+                  : changed.hasOnly(["businessName", "location", "availability", "serviceAreaLabel", "description", "contactPhone", "services", "vehicleTypes", "operatingHours", "startingPrice", "emergencyServiceAvailable", "acceptsScheduledBookings", "photoUrls", "hoursType", "is24Hours", "weeklyHours", "totalSlots", "availableSlots", "visibility"])
+                    && (!changed.hasAny(["visibility"]) || accountIsActive(uid))
+                    && validPublicListingUpdate(uid))
+                : false);
+    }
+    function validMechanicProfileEdit(uid) {
+      let profilePath = /databases/$(database)/documents/users/$(uid)/providerProfile/profile;
+      let oldProfile = get(profilePath).data;
+      return signedIn()
+        && request.auth.uid == uid
+        && oldProfile.uid == uid
+        && oldProfile.role == "onsite-mechanic"
+        && oldProfile.verificationStatus in ["INCOMPLETE", "PENDING", "VERIFIED", "REJECTED"]
+        && request.resource.data.uid == oldProfile.uid
+        && request.resource.data.role == oldProfile.role
+        && request.resource.data.verificationStatus == oldProfile.verificationStatus
+        && request.resource.data.identification == oldProfile.identification
+        && request.resource.data.diff(oldProfile).affectedKeys().hasOnly([
+          "personal", "professional", "credentials", "serviceInfo", "publicListing", "updatedAt"
+        ])
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validTowingCompanyProfileEdit(uid) {
+      let profilePath = /databases/$(database)/documents/users/$(uid)/towingCompanyProfile/profile;
+      let oldProfile = get(profilePath).data;
+      return signedIn()
+        && request.auth.uid == uid
+        && oldProfile.uid == uid
+        && oldProfile.role == "towing-company"
+        && oldProfile.verificationStatus in ["INCOMPLETE", "PENDING", "VERIFIED", "REJECTED"]
+        && request.resource.data.uid == oldProfile.uid
+        && request.resource.data.role == oldProfile.role
+        && request.resource.data.verificationStatus == oldProfile.verificationStatus
+        && request.resource.data.businessDocuments == oldProfile.businessDocuments
+        && request.resource.data.representative.governmentIdType == oldProfile.representative.governmentIdType
+        && request.resource.data.representative.governmentIdNumber == oldProfile.representative.governmentIdNumber
+        && request.resource.data.representative.validIdUrl == oldProfile.representative.validIdUrl
+        && request.resource.data.representative.profilePhotoUrl == oldProfile.representative.profilePhotoUrl
+        && request.resource.data.diff(oldProfile).affectedKeys().hasOnly([
+          "company", "services", "representative", "updatedAt"
+        ])
+        && request.resource.data.company.keys().hasOnly([
+          "companyName", "phone", "address", "cityMunicipality", "operatingHours"
+        ])
+        && request.resource.data.company.companyName is string
+        && request.resource.data.company.companyName.size() > 0
+        && request.resource.data.company.companyName.size() <= 120
+        && request.resource.data.company.phone is string
+        && request.resource.data.company.phone.size() > 0
+        && request.resource.data.company.phone.size() <= 30
+        && request.resource.data.company.address is string
+        && request.resource.data.company.address.size() > 0
+        && request.resource.data.company.address.size() <= 300
+        && request.resource.data.company.cityMunicipality is string
+        && request.resource.data.company.cityMunicipality.size() > 0
+        && request.resource.data.company.cityMunicipality.size() <= 120
+        && request.resource.data.company.operatingHours is string
+        && request.resource.data.company.operatingHours.size() > 0
+        && request.resource.data.company.operatingHours.size() <= 200
+        && request.resource.data.services.keys().hasOnly([
+          "towingServices", "vehicleTypesSupported", "serviceArea", "emergencyServiceAvailable"
+        ])
+        && request.resource.data.services.towingServices is list
+        && request.resource.data.services.towingServices.size() >= 1
+        && request.resource.data.services.towingServices.size() <= 5
+        && request.resource.data.services.towingServices.hasOnly([
+          "Flatbed Towing", "Wheel-Lift Towing", "Emergency Roadside Assistance",
+          "Accident Recovery", "Motorcycle Towing"
+        ])
+        && request.resource.data.services.vehicleTypesSupported is list
+        && request.resource.data.services.vehicleTypesSupported.size() >= 1
+        && request.resource.data.services.vehicleTypesSupported.size() <= 6
+        && request.resource.data.services.vehicleTypesSupported.hasOnly([
+          "Motorcycle", "Car", "SUV", "Pickup Truck", "Van", "Truck"
+        ])
+        && request.resource.data.services.serviceArea is string
+        && request.resource.data.services.serviceArea.size() > 0
+        && request.resource.data.services.serviceArea.size() <= 120
+        && request.resource.data.services.emergencyServiceAvailable is bool
+        && request.resource.data.representative.keys().hasOnly([
+          "fullName", "governmentIdType", "governmentIdNumber", "validIdUrl", "profilePhotoUrl"
+        ])
+        && request.resource.data.representative.fullName is string
+        && request.resource.data.representative.fullName.size() > 0
+        && request.resource.data.representative.fullName.size() <= 120
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validHomeGarageListingProfile(uid) {
+      let verification = get(/databases/$(database)/documents/users/$(uid)/homeGarageVerification/profile).data;
+      return verification.business.name is string
+        && verification.business.name.size() > 0;
+    }
+
+    function validShopVehicle() {
+      let vehicle = get(/databases/$(database)/documents/users/$(request.auth.uid)/vehicles/$(request.resource.data.vehicleId)).data;
+      return request.resource.data.vehicle == vehicle.make + " " + vehicle.model
+        && request.resource.data.vehicleYear == vehicle.year
+        && request.resource.data.vehiclePlate == vehicle.plateNumber;
+    }
+
+    function validShopBookingListing() {
+      let listing = get(/databases/$(database)/documents/providerListings/$(request.resource.data.providerId)).data;
+      return validBookingProvider()
+        && listing.category == "Auto Shops"
+        && listing.emergencyServiceAvailable == true
+        && request.resource.data.shopLatitude == listing.location.latitude
+        && request.resource.data.shopLongitude == listing.location.longitude
+        && request.resource.data.shopAreaLabel == listing.serviceAreaLabel;
+    }
+
+    function isOpenShop(uid) {
+      let shop = get(/databases/$(database)/documents/providers/$(uid)).data;
+      return isShopOwner(uid)
+        && shop.uid == uid
+        && shop.role == "shop-owner"
+        && shop.status == "open"
+        && shop.businessName is string && shop.businessName.size() > 0
+        && shop.phone is string && shop.phone.size() > 0
+        && shop.address is string && shop.address.size() > 0
+        && shop.latitude is number && shop.latitude >= -90 && shop.latitude <= 90
+        && shop.longitude is number && shop.longitude >= -180 && shop.longitude <= 180
+        && !(shop.latitude == 0 && shop.longitude == 0);
+    }
+
+    function validShopBooking() {
+      return request.resource.data.bookingType == "shop-owner"
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "owner"
+        && request.resource.data.keys().hasOnly([
+          "bookingType", "customerId", "customerName", "customerEmail", "customerPhone",
+          "providerId", "providerName", "vehicleId", "vehicle", "vehicleYear",
+          "vehiclePlate", "latitude", "longitude", "problem", "notes", "startingPrice", "status",
+          "createdAt", "updatedAt", "shopLatitude", "shopLongitude", "shopAreaLabel", "timingMode", "urgency", "scheduledAt"
+        ])
+        && request.resource.data.problem is string
+        && request.resource.data.problem.size() > 0
+        && request.resource.data.problem.size() <= 300
+        && verifiedShop(request.resource.data.providerId)
+        && (request.resource.data.timingMode == "scheduled"
+          ? (isShopOwner(request.resource.data.providerId)
+            && get(/databases/$(database)/documents/providers/$(request.resource.data.providerId)).data.uid == request.resource.data.providerId
+            && get(/databases/$(database)/documents/providers/$(request.resource.data.providerId)).data.role == "shop-owner")
+          : isOpenShop(request.resource.data.providerId))
+        && validShopBookingListing()
+        && validShopVehicle();
+    }
+
+    function validHomeGarageBooking() {
+      let listing = get(/databases/$(database)/documents/providerListings/$(request.resource.data.providerId)).data;
+      let vehicle = get(/databases/$(database)/documents/users/$(request.auth.uid)/vehicles/$(request.resource.data.vehicleId)).data;
+      return signedIn()
+        && verifiedVehicleOwner(request.auth.uid)
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "owner"
+        && request.resource.data.bookingType == "homegarage"
+        && request.resource.data.keys().hasOnly([
+          "bookingType", "customerId", "customerName", "customerPhone", "providerId", "providerName",
+          "vehicleId", "vehicle", "vehicleYear", "vehiclePlate", "problem", "notes",
+          "garageLatitude", "garageLongitude", "serviceAreaLabel", "startingPrice", "status",
+          "createdAt", "updatedAt", "timingMode", "urgency", "scheduledAt"
+        ])
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.customerName is string && request.resource.data.customerName.size() > 0
+        && request.resource.data.customerName.size() <= 120
+        && request.resource.data.customerPhone is string
+        && request.resource.data.customerPhone.size() <= 30
+        && request.resource.data.providerId is string && request.resource.data.providerId != request.auth.uid
+        && listing.providerId == request.resource.data.providerId
+        && listing.role == "homegarage" && listing.category == "Parking Lots"
+        && listing.visibility == "active" && validBookingTiming(listing)
+        && approvedHomeGarage(request.resource.data.providerId)
+        && request.resource.data.providerName == listing.businessName
+        && request.resource.data.vehicleId is string
+        && request.resource.data.vehicle == vehicle.make + " " + vehicle.model
+        && request.resource.data.vehicleYear == vehicle.year
+        && request.resource.data.vehiclePlate == vehicle.plateNumber
+        && request.resource.data.problem is string && request.resource.data.problem.size() > 0
+        && request.resource.data.problem.size() <= 300
+        && request.resource.data.notes is string && request.resource.data.notes.size() <= 1000
+        && request.resource.data.garageLatitude == listing.location.latitude
+        && request.resource.data.garageLongitude == listing.location.longitude
+        && request.resource.data.serviceAreaLabel == listing.serviceAreaLabel
+        && request.resource.data.startingPrice is string && request.resource.data.startingPrice.size() <= 60
+        && request.resource.data.status == "pending"
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validHomeGarageBookingLock(bookingId) {
+      let lockPath = /databases/$(database)/documents/users/$(request.resource.data.customerId)/homeGarageBookingLocks/$(request.resource.data.providerId);
+      return existsAfter(lockPath)
+        && getAfter(lockPath).data.customerId == request.resource.data.customerId
+        && getAfter(lockPath).data.providerId == request.resource.data.providerId
+        && getAfter(lockPath).data.bookingId == bookingId;
+    }
+
+    function validHomeGarageBookingLockWrite(uid, providerId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      return signedIn()
+        && isDocumentOwner(uid)
+        && request.resource.data.keys().hasOnly(["customerId", "providerId", "bookingId"])
+        && request.resource.data.customerId == uid
+        && request.resource.data.providerId == providerId
+        && request.resource.data.bookingId is string
+        && existsAfter(bookingPath)
+        && getAfter(bookingPath).data.bookingType == "homegarage"
+        && getAfter(bookingPath).data.customerId == uid
+        && getAfter(bookingPath).data.providerId == providerId
+        && getAfter(bookingPath).data.status == "pending";
+    }
+
+    function validHomeGarageBookingTransition(bookingId) {
+      let before = resource.data.status;
+      let after = request.resource.data.status;
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "homegarage"
+        && approvedHomeGarage(request.auth.uid)
+        && ((before == "pending" && after == "rejected"
+              && optionalBookingReasonIsValid(request.resource.data, "declineReason")
+              && optionalRiskEventIsValid("provider_decline", "pending")
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "declineReason", "riskEventType", "riskEventAt"]))
+          || (before == "pending" && after == "accepted"
+              && reservationClaimedFor(bookingId, resource.data)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"]))
+          || (before == "accepted" && after == "accepted"
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["assessmentPrice", "updatedAt"])
+              && request.resource.data.assessmentPrice is number
+              && request.resource.data.assessmentPrice >= 0
+              && request.resource.data.assessmentPrice <= 100000000)
+          || (before == "accepted" && after == "vehicle_arrived"
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"]))
+          || (before == "vehicle_arrived" && after == "diagnosing"
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"]))
+          || (before == "diagnosing" && after == "repairing"
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"]))
+          || ((before == "repairing" || before == "in_progress") && after == "completed"
+              && request.resource.data.finalPrice is number
+              && request.resource.data.finalPrice >= 0
+              && request.resource.data.finalPrice <= 100000000
+              && request.resource.data.finalPrice * 100 % 1 == 0
+              && request.resource.data.completedAt == request.time
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "finalPrice", "completedAt", "completionNote"])
+              && (!request.resource.data.keys().hasAny(["completionNote"])
+                || (request.resource.data.completionNote is string && request.resource.data.completionNote.size() <= 160))));
+    }
+
+    // One lock per customer/shop pair serializes simultaneous request creates.
+    // The lock must point to the pending booking created in the same commit.
+    function validShopBookingLock(bookingId) {
+      let lockPath = /databases/$(database)/documents/users/$(request.resource.data.customerId)/shopBookingLocks/$(request.resource.data.providerId);
+      return existsAfter(lockPath)
+        && getAfter(lockPath).data.customerId == request.resource.data.customerId
+        && getAfter(lockPath).data.providerId == request.resource.data.providerId
+        && getAfter(lockPath).data.bookingId == bookingId;
+    }
+
+    function validShopBookingLockWrite(uid, providerId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(request.resource.data.bookingId);
+      return signedIn()
+        && request.resource.data.keys().hasOnly(["customerId", "providerId", "bookingId"])
+        && isDocumentOwner(uid)
+        && request.resource.data.customerId == uid
+        && request.resource.data.providerId == providerId
+        && request.resource.data.bookingId is string
+        && existsAfter(bookingPath)
+        && getAfter(bookingPath).data.bookingType == "shop-owner"
+        && getAfter(bookingPath).data.customerId == request.auth.uid
+        && getAfter(bookingPath).data.providerId == request.resource.data.providerId
+        && getAfter(bookingPath).data.status == "pending";
+    }
+
+    function validShopBookingTransition(bookingId) {
+      let before = resource.data.status;
+      let after = request.resource.data.status;
+      return isShopOwner(request.auth.uid)
+        && ((before == "pending" && after == "accepted"
+              && (resource.data.get("timingMode", "now") == "scheduled" || isOpenShop(request.auth.uid))
+              && verifiedShop(request.auth.uid)
+              && reservationClaimedFor(bookingId, resource.data)
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"]))
+          || (before == "pending" && after == "rejected"
+              && optionalRiskEventIsValid("provider_decline", "pending")
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "declineReason", "riskEventType", "riskEventAt"])
+              && optionalBookingReasonIsValid(request.resource.data, "declineReason"))
+          || (before == "accepted" && after == "vehicle_arrived"
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"]))
+          || (before == "vehicle_arrived" && after == "diagnosing"
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"]))
+          || (before == "diagnosing" && after == "repairing"
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"]))
+          || (before == "repairing" && after == "completed"
+              && request.resource.data.finalPrice is number
+              && request.resource.data.finalPrice >= 0
+              && request.resource.data.finalPrice <= 100000000
+              && request.resource.data.finalPrice * 100 % 1 == 0
+              && request.resource.data.completedAt == request.time
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "finalPrice", "completedAt", "completionNote"])
+              && (!request.resource.data.keys().hasAny(["completionNote"])
+                || (request.resource.data.completionNote is string && request.resource.data.completionNote.size() <= 160))));
+    }
+
+    function validTowingBooking(listing) {
+      let booking = request.resource.data;
+      let pricing = get(/databases/$(database)/documents/users/$(booking.providerId)/towingPricing/config).data;
+      return booking.keys().hasOnly([
+          "bookingType", "customerId", "customerName", "customerEmail", "customerPhone",
+          "providerId", "providerName", "vehicleId", "vehicle", "vehicleYear",
+          "vehiclePlate", "latitude", "longitude", "providerLatitude", "providerLongitude",
+          "destinationLatitude", "destinationLongitude", "providerToPickupDistanceKm",
+          "pickupToDestinationDistanceKm", "totalDistanceKm", "basePrice",
+          "pricePerKm", "distanceCharge", "estimatedTotalPrice", "pricingMode", "dispatcherPhone",
+          "pickupLocation", "destination", "towingType",
+          "vehicleCondition", "notes", "startingPrice", "status", "createdAt",
+          "updatedAt", "timingMode", "urgency", "scheduledAt"
+        ])
+        && booking.providerLatitude == listing.location.latitude
+        && booking.providerLongitude == listing.location.longitude
+        && booking.destinationLatitude is number
+        && booking.destinationLatitude >= -90
+        && booking.destinationLatitude <= 90
+        && booking.destinationLongitude is number
+        && booking.destinationLongitude >= -180
+        && booking.destinationLongitude <= 180
+        && !(booking.destinationLatitude == 0 && booking.destinationLongitude == 0)
+        && booking.providerToPickupDistanceKm is number
+        && booking.providerToPickupDistanceKm >= 0
+        && booking.pickupToDestinationDistanceKm is number
+        && booking.pickupToDestinationDistanceKm >= 0
+        && booking.totalDistanceKm is number
+        && booking.totalDistanceKm > 0
+        && booking.totalDistanceKm <= 2000
+        && booking.totalDistanceKm >= booking.providerToPickupDistanceKm + booking.pickupToDestinationDistanceKm - 0.02
+        && booking.totalDistanceKm <= booking.providerToPickupDistanceKm + booking.pickupToDestinationDistanceKm + 0.02
+        && booking.pricingMode in ["fixed", "dispatcher"]
+        && booking.dispatcherPhone is string
+        && (
+          ((pricing.pricingMode == null || pricing.pricingMode == "fixed")
+            && booking.pricingMode == "fixed"
+            && booking.dispatcherPhone == ""
+            && booking.basePrice is number
+            && booking.basePrice == pricing.basePrice
+            && booking.pricePerKm is number
+            && booking.pricePerKm == pricing.pricePerKm
+            && booking.distanceCharge is number
+            && booking.distanceCharge >= booking.totalDistanceKm * booking.pricePerKm - 0.01
+            && booking.distanceCharge <= booking.totalDistanceKm * booking.pricePerKm + 0.01
+            && booking.estimatedTotalPrice is number
+            && booking.estimatedTotalPrice >= booking.basePrice + booking.distanceCharge - 0.01
+            && booking.estimatedTotalPrice <= booking.basePrice + booking.distanceCharge + 0.01)
+          || (pricing.pricingMode == "dispatcher"
+            && booking.pricingMode == "dispatcher"
+            && booking.dispatcherPhone == pricing.dispatcherPhone
+            && booking.dispatcherPhone.size() > 0
+            && booking.basePrice == 0
+            && booking.pricePerKm == 0
+            && booking.distanceCharge == 0
+            && booking.estimatedTotalPrice == 0)
+        )
+        && booking.pickupLocation is string
+        && booking.pickupLocation.size() > 0
+        && booking.pickupLocation.size() <= 300
+        && booking.destination is string
+        && booking.destination.size() > 0
+        && booking.destination.size() <= 300
+        && booking.towingType in ["Flatbed Towing", "Wheel-Lift Towing", "Motorcycle Towing", "Emergency Towing"]
+        && booking.vehicleCondition in ["Vehicle can move", "Vehicle cannot move", "Vehicle badly damaged", "Accident vehicle"];
+    }
+
+    function validTowingPricingShape() {
+      return request.resource.data.keys().hasOnly([
+          "basePrice", "pricePerKm", "pricingMode", "dispatcherPhone", "createdAt", "updatedAt"
+        ])
+        && request.resource.data.basePrice is number
+        && request.resource.data.basePrice >= 0
+        && request.resource.data.basePrice <= 1000000
+        && request.resource.data.pricePerKm is number
+        && request.resource.data.pricePerKm >= 0
+        && request.resource.data.pricePerKm <= 100000
+        && request.resource.data.pricingMode in ["fixed", "dispatcher"]
+        && request.resource.data.dispatcherPhone is string
+        && request.resource.data.dispatcherPhone.size() <= 50
+        && (request.resource.data.pricingMode == "fixed" || request.resource.data.dispatcherPhone.size() > 0);
+    }
+
+    function validVehicleShape(vehicleId) {
+      return request.resource.data.keys().hasOnly([
+          "vehicleId", "type", "make", "model", "year", "color",
+          "plateNumber", "createdAt", "updatedAt"
+        ])
+        && request.resource.data.vehicleId == vehicleId
+        && request.resource.data.type in ["Car", "SUV", "Pickup Truck", "Van", "Motorcycle", "Truck"]
+        && request.resource.data.make is string
+        && request.resource.data.make.size() > 0
+        && request.resource.data.make.size() <= 60
+        && request.resource.data.model is string
+        && request.resource.data.model.size() > 0
+        && request.resource.data.model.size() <= 60
+        && request.resource.data.year is int
+        && request.resource.data.year >= 1900
+        && request.resource.data.year <= 2100
+        && request.resource.data.color is string
+        && request.resource.data.color.size() > 0
+        && request.resource.data.color.size() <= 40
+        && request.resource.data.plateNumber is string
+        && request.resource.data.plateNumber.size() > 0
+        && request.resource.data.plateNumber.size() <= 20;
+    }
+
+    function validProviderBookingTransition(bookingId) {
+      let before = resource.data.status;
+      let after = request.resource.data.status;
+      return (before == "pending" && after == "rejected"
+          && optionalRiskEventIsValid("provider_decline", "pending")
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "declineReason", "riskEventType", "riskEventAt"])
+          && optionalBookingReasonIsValid(request.resource.data, "declineReason"))
+        || (before == "pending" && after in ["accepted", "cancelled"]
+          && (after != "accepted" || reservationClaimedFor(bookingId, resource.data)))
+        || (before == "accepted" && after in ["en_route", "cancelled"])
+        || (before == "en_route" && after in ["arrived", "cancelled"])
+        || (before == "arrived" && after == "in_progress")
+        || (before == "in_progress" && after == "completed"
+          && request.resource.data.finalPrice is number
+          && request.resource.data.finalPrice >= 0
+          && request.resource.data.finalPrice <= 100000000
+          && request.resource.data.finalPrice * 100 % 1 == 0
+          && request.resource.data.completedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasAll(["status", "updatedAt", "finalPrice", "completedAt"]));
+    }
+
+    function validMechanicLocationUpdate() {
+      return resource.data.bookingType == "onsite-mechanic"
+        && resource.data.status in ["accepted", "en_route", "arrived", "in_progress"]
+        && request.resource.data.mechanicLatitude is number
+        && request.resource.data.mechanicLatitude >= -90
+        && request.resource.data.mechanicLatitude <= 90
+        && request.resource.data.mechanicLongitude is number
+        && request.resource.data.mechanicLongitude >= -180
+        && request.resource.data.mechanicLongitude <= 180
+        && request.resource.data.mechanicLocationUpdatedAt == request.time;
+    }
+
+    function validProviderReview(reviewId) {
+      let bookingPath = /databases/$(database)/documents/bookings/$(reviewId);
+      let booking = get(bookingPath).data;
+      return signedIn()
+        && exists(bookingPath)
+        && request.resource.data.keys().hasOnly([
+          "bookingId", "customerId", "providerId", "providerRole", "rating",
+          "comment", "createdAt", "updatedAt"
+        ])
+        && request.resource.data.bookingId == reviewId
+        && request.resource.data.customerId == request.auth.uid
+        && booking.customerId == request.auth.uid
+        && booking.status == "completed"
+        && request.resource.data.providerId == booking.providerId
+        && request.resource.data.providerId != request.auth.uid
+        && request.resource.data.providerRole == booking.bookingType
+        && request.resource.data.providerRole in ["onsite-mechanic", "towing-company", "shop-owner", "homegarage"]
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5
+        && request.resource.data.comment is string
+        && request.resource.data.comment.size() <= 1000
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validParkingProviderReview(reviewId) {
+      let bookingPath = /databases/$(database)/documents/parkingBookings/$(reviewId);
+      let booking = get(bookingPath).data;
+      return signedIn()
+        && exists(bookingPath)
+        && request.resource.data.keys().hasOnly([
+          "bookingId", "customerId", "providerId", "providerRole", "rating",
+          "comment", "createdAt", "updatedAt"
+        ])
+        && request.resource.data.bookingId == reviewId
+        && request.resource.data.customerId == request.auth.uid
+        && booking.customerId == request.auth.uid
+        && booking.status == "completed"
+        && request.resource.data.providerId == booking.providerId
+        && request.resource.data.providerId != request.auth.uid
+        && request.resource.data.providerRole == "homegarage"
+        && request.resource.data.rating is int
+        && request.resource.data.rating >= 1
+        && request.resource.data.rating <= 5
+        && request.resource.data.comment is string
+        && request.resource.data.comment.size() <= 1000
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validContactPhone(data) {
+      return data.contactPhone is string
+        && data.contactPhone.matches("^\\+[1-9][0-9]{7,14}$")
+        && data.contactPhoneVerified == false;
+    }
+
+    // General account data remains private to its account owner.
+    match /users/{uid} {
+      allow create: if isDocumentOwner(uid)
+        && request.resource.data.uid == uid
+        && (!request.resource.data.keys().hasAny([
+              "contactPhone", "contactPhoneVerified"
+            ]) || validContactPhone(request.resource.data))
+        && (
+          request.resource.data.get("role", "") in [
+            "owner", "onsite-mechanic", "shop-owner",
+            "towing-company", "homegarage"
+          ]
+          || (
+            request.resource.data.keys().hasOnly([
+              "uid", "contactPhone", "contactPhoneVerified"
+            ])
+            && validContactPhone(request.resource.data)
+          )
+        );
+      allow get: if isDocumentOwner(uid)
+        || (isAdmin() && resource.data.role in ["onsite-mechanic", "shop-owner", "towing-company", "homegarage", "owner"]);
+      allow list: if isAdmin();
+      allow update: if validAdminAccountStatus(uid);
+      allow update: if isDocumentOwner(uid)
+        && resource.data.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(["contactPhone", "contactPhoneVerified"])
+        && validContactPhone(request.resource.data);
+      allow update: if isDocumentOwner(uid)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.role == resource.data.role
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(["contactPhone", "contactPhoneVerified"])
+          || validContactPhone(request.resource.data)
+        )
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          "accountStatus", "accountStatusUpdatedAt", "accountStatusUpdatedBy", "accountStatusNotificationId", "subscription"
+        ]);
+      allow update: if validDemoSubscriptionActivation(uid);
+      allow delete: if false;
+
+      match /vehicles/{vehicleId} {
+        allow get, list: if isDocumentOwner(uid);
+        allow create: if isDocumentOwner(uid)
+          && validVehicleShape(vehicleId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isDocumentOwner(uid)
+          && validVehicleShape(vehicleId)
+          && request.resource.data.vehicleId == resource.data.vehicleId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            "type", "make", "model", "year", "color", "plateNumber", "updatedAt"
+          ]);
+        allow delete: if isDocumentOwner(uid);
+      }
+
+      match /demoSubscriptionTransactions/{transactionId} {
+        allow get, list: if isDocumentOwner(uid)
+          || (isAdmin() && isProviderRole(get(/databases/$(database)/documents/users/$(uid)).data.role));
+        allow create: if validDemoSubscriptionHistoryCreate(uid, transactionId);
+        allow update, delete: if false;
+      }
+
+      match /notifications/{notificationId} {
+        allow get, list: if isDocumentOwner(uid);
+        allow create: if validCustomerNotificationCreate(uid, notificationId);
+        allow update: if (isDocumentOwner(uid)
+            && resource.data.customerId == uid
+            && resource.data.isRead == false
+            && request.resource.data.isRead == true
+            && request.resource.data.readAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["isRead", "readAt"]))
+          || validCustomerNotificationUpdate(uid, notificationId);
+        allow delete: if false;
+      }
+
+      match /mechanicNotifications/{notificationId} {
+        allow get, list: if isDocumentOwner(uid);
+        allow create: if validMechanicNotificationCreate(uid, notificationId);
+        allow update: if (isDocumentOwner(uid)
+            && resource.data.providerId == uid
+            && resource.data.isRead == false
+            && request.resource.data.isRead == true
+            && request.resource.data.readAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["isRead", "readAt"]))
+          || validMechanicNotificationUpdate(uid, notificationId);
+        allow delete: if false;
+      }
+
+      match /towingNotifications/{notificationId} {
+        allow get, list: if isDocumentOwner(uid);
+        allow create: if validTowingNotificationCreate(uid, notificationId);
+        allow update: if (isDocumentOwner(uid)
+            && resource.data.providerId == uid
+            && resource.data.isRead == false
+            && request.resource.data.isRead == true
+            && request.resource.data.readAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["isRead", "readAt"]))
+          || validTowingNotificationUpdate(uid, notificationId);
+        allow delete: if false;
+      }
+
+      match /shopNotifications/{notificationId} {
+        allow get, list: if isDocumentOwner(uid);
+        allow create: if validShopNotificationCreate(uid, notificationId);
+        allow update: if (isDocumentOwner(uid)
+            && resource.data.providerId == uid
+            && resource.data.isRead == false
+            && request.resource.data.isRead == true
+            && request.resource.data.readAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["isRead", "readAt"]))
+          || validShopNotificationUpdate(uid, notificationId);
+        allow delete: if false;
+      }
+
+      match /homeGarageNotifications/{notificationId} {
+        allow get, list: if isDocumentOwner(uid);
+        allow create: if validHomeGarageNotificationCreate(uid, notificationId);
+        allow update: if (isDocumentOwner(uid) && resource.data.providerId == uid
+            && resource.data.isRead == false && request.resource.data.isRead == true
+            && request.resource.data.readAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["isRead", "readAt"]))
+          || validHomeGarageNotificationUpdate(uid, notificationId);
+        allow delete: if false;
+      }
+
+      // Account status messages are created by admins in the same batch as a
+      // provider status transition.
+      match /accountStatusNotifications/{notificationId} {
+        allow get, list: if isDocumentOwner(uid);
+        allow create: if request.resource.data.keys().hasOnly([
+            "notificationId", "providerId", "providerRole", "status", "previousStatus", "title", "message", "reason",
+            "isRead", "readAt", "createdAt", "updatedAt"
+          ])
+          && (validAdminVerificationNotification(uid, notificationId)
+            || validAdminAccountStatusNotification(uid, notificationId));
+        allow update: if isDocumentOwner(uid)
+          && resource.data.providerId == uid
+          && resource.data.isRead == false
+          && request.resource.data.isRead == true
+          && request.resource.data.readAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["isRead", "readAt"]);
+        allow update: if isAdmin()
+          && resource.data.providerId == uid
+          && resource.data.status == "ACTIVE"
+          && get(/databases/$(database)/documents/users/$(uid)).data.accountStatus == "active"
+          && get(/databases/$(database)/documents/users/$(uid)).data.accountStatusNotificationId == notificationId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["message", "updatedAt"])
+          && request.resource.data.message is string
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if false;
+      }
+
+      // Per-shop idempotency pointer, private to the vehicle owner.
+      match /shopBookingLocks/{providerId} {
+        allow get: if isDocumentOwner(uid);
+        allow list: if false;
+        allow create, update: if validShopBookingLockWrite(uid, providerId);
+        allow delete: if false;
+      }
+
+      match /homeGarageBookingLocks/{providerId} {
+        allow get: if isDocumentOwner(uid);
+        allow list: if false;
+        allow create, update: if validHomeGarageBookingLockWrite(uid, providerId);
+        allow delete: if false;
+      }
+
+      // Providers may submit and resubmit private verification information,
+      // but cannot mark themselves as verified from the client application.
+      match /ownerProfile/profile {
+        allow get: if isDocumentOwner(uid) || isAdmin();
+        allow update: if validAdminReview(uid, "owner", false);
+        allow create, update: if isDocumentOwner(uid)
+          && request.resource.data.uid == uid
+          && request.resource.data.role == "owner"
+          && isPendingVerificationSubmission();
+        allow update: if isDocumentOwner(uid)
+          && request.resource.data.uid == resource.data.uid
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.verificationStatus == resource.data.verificationStatus
+          && request.resource.data.identification == resource.data.identification
+          && request.resource.data.vehicleDocuments == resource.data.vehicleDocuments
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["personal", "updatedAt"])
+          && request.resource.data.personal.keys().hasOnly(["fullName", "phone", "address", "cityMunicipality"])
+          && request.resource.data.personal.fullName is string
+          && request.resource.data.personal.phone is string
+          && request.resource.data.personal.address is string
+          && request.resource.data.personal.cityMunicipality is string;
+        allow delete: if false;
+      }
+
+      match /providerProfile/profile {
+        allow get: if isDocumentOwner(uid) || isAdmin();
+        allow list: if isAdmin() && resource.data.verificationStatus == "PENDING";
+        allow create: if isDocumentOwner(uid) && isPendingVerificationSubmission();
+        allow update: if validAdminReview(uid, "onsite-mechanic", false)
+          || (isDocumentOwner(uid) && isPendingVerificationSubmission())
+          || validMechanicProfileEdit(uid);
+        allow delete: if false;
+      }
+
+      match /towingCompanyProfile/profile {
+        allow get: if isDocumentOwner(uid) || isAdmin();
+        allow list: if isAdmin() && resource.data.verificationStatus == "PENDING";
+        allow create: if isDocumentOwner(uid)
+          && request.resource.data.uid == uid
+          && request.resource.data.role == "towing-company"
+          && isPendingVerificationSubmission();
+        allow update: if (isDocumentOwner(uid)
+            && resource.data.uid == uid
+            && resource.data.role == "towing-company"
+            && resource.data.verificationStatus in ["INCOMPLETE", "PENDING", "REJECTED"]
+            && isPendingVerificationSubmission())
+          || validAdminReview(uid, "towing-company", false)
+          || validTowingCompanyProfileEdit(uid);
+        allow delete: if false;
+      }
+
+      // Auto shops submit private verification documents here. Client writes
+      // are limited to a pending submission; approval remains administrator-controlled.
+      match /shopVerification/profile {
+        allow get: if isDocumentOwner(uid) || isAdmin();
+        allow update: if validAdminReview(uid, "shop-owner", false);
+        allow create: if isDocumentOwner(uid)
+          && request.resource.data.uid == uid
+          && request.resource.data.role == "shop-owner"
+          && request.resource.data.verificationStatus == "PENDING";
+        allow update: if isDocumentOwner(uid)
+            && request.resource.data.uid == uid
+            && request.resource.data.role == "shop-owner"
+            && request.resource.data.verificationStatus == "PENDING";
+        allow delete: if false;
+      }
+
+      // HomeGarage parking providers submit private business documents here.
+      // Approval is performed by administration, never by the client.
+      match /homeGarageVerification/profile {
+        allow get: if isDocumentOwner(uid) || isAdmin();
+        allow create: if isDocumentOwner(uid)
+          && request.resource.data.uid == uid
+          && request.resource.data.role == "homegarage"
+          && request.resource.data.verificationStatus == "PENDING";
+        allow update: if validAdminReview(uid, "homegarage", false)
+          || (isDocumentOwner(uid)
+            && request.resource.data.uid == uid
+            && request.resource.data.role == "homegarage"
+            && request.resource.data.verificationStatus == "PENDING");
+        allow delete: if false;
+      }
+
+      match /towingPricing/{pricingId} {
+        allow get: if pricingId == "config" && (isDocumentOwner(uid)
+          || (signedIn()
+            && exists(/databases/$(database)/documents/providerListings/$(uid))
+            && get(/databases/$(database)/documents/providerListings/$(uid)).data.role == "towing-company"
+            && get(/databases/$(database)/documents/providerListings/$(uid)).data.visibility == "active"));
+        allow list: if false;
+        allow create: if pricingId == "config"
+          && isDocumentOwner(uid)
+          && verifiedTowingCompany(uid)
+          && validTowingPricingShape()
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if pricingId == "config"
+          && isDocumentOwner(uid)
+          && verifiedTowingCompany(uid)
+          && validTowingPricingShape()
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            "basePrice", "pricePerKm", "pricingMode", "dispatcherPhone", "updatedAt"
+          ]);
+        allow delete: if false;
+      }
+    }
+
+    // Business profiles stay private. Only trusted administration can approve a
+    // shop; clients cannot set approval, replace an approved doc or delete it.
+    match /providers/{uid} {
+      allow read: if isDocumentOwner(uid) || (isAdmin() && resource.data.role == "shop-owner");
+      allow list: if isAdmin() && resource.data.role == "shop-owner";
+      allow update: if validShopReview(uid);
+      allow create: if isDocumentOwner(uid)
+        && ((isShopOwner(uid)
+            && request.resource.data.uid == uid
+            && request.resource.data.role == "shop-owner"
+            && request.resource.data.verified == false
+            && request.resource.data.rating == 0
+            && request.resource.data.status == "closed")
+          || (!isShopOwner(uid) && request.resource.data.role != "shop-owner"));
+      allow update: if isDocumentOwner(uid)
+        && ((isShopOwner(uid) && resource.data.role == "shop-owner"
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              "businessName", "phone", "address", "latitude", "longitude", "status"
+            ])
+            && request.resource.data.status in ["open", "closed"])
+          || (isShopOwner(uid) && resource.data.role == "shop-owner"
+            && validApprovedShopProfileSync(uid))
+          || (!isShopOwner(uid) && resource.data.role != "shop-owner" && request.resource.data.role != "shop-owner"));
+      allow delete: if isDocumentOwner(uid) && !isShopOwner(uid) && resource.data.role != "shop-owner";
+    }
+
+    // Providers publish the minimal customer-map document directly. If a
+    // provider's verification is later revoked, the trusted admin workflow
+    // must remove or deactivate this existing listing.
+    function isGuestReadablePhoneFreeListing() {
+      return resource.data.get("contactPhone", "") == ""
+        && resource.data.visibility == "active"
+        && (resource.data.availability == "available" || resource.data.get("acceptsScheduledBookings", false) == true);
+    }
+
+    // This collection is an ID-only index. Entries are created once alongside
+    // a valid public listing and remain stable across availability and admin
+    // hide/restore operations. Listing reads still pass the rule below.
+    match /publicProviderDirectory/{providerId} {
+      allow get, list: if true;
+      allow create: if isDocumentOwner(providerId)
+        && request.resource.data.keys().size() == 0
+        && accountIsActive(providerId)
+        && existsAfter(/databases/$(database)/documents/providerListings/$(providerId))
+        && getAfter(/databases/$(database)/documents/providerListings/$(providerId)).data.providerId == providerId
+        && getAfter(/databases/$(database)/documents/providerListings/$(providerId)).data.visibility == "active"
+        && getAfter(/databases/$(database)/documents/providerListings/$(providerId)).data.get("contactPhone", "") == ""
+        && (getAfter(/databases/$(database)/documents/providerListings/$(providerId)).data.availability == "available"
+          || getAfter(/databases/$(database)/documents/providerListings/$(providerId)).data.get("acceptsScheduledBookings", false) == true);
+      allow update, delete: if false;
+    }
+
+    match /providerListings/{providerId} {
+      allow get: if isAdmin() || isDocumentOwner(providerId) || (signedIn() && resource.data.visibility == "active" && (resource.data.availability == "available" || resource.data.get("acceptsScheduledBookings", false) == true)) || isGuestReadablePhoneFreeListing();
+      // Guest collection reads stay disabled until the empty-marker list grant
+      // has passed the separate safety review and rollout gate.
+      allow list: if isAdmin() || (signedIn() && resource.data.visibility == "active" && (resource.data.availability == "available" || resource.data.get("acceptsScheduledBookings", false) == true));
+      allow create: if accountIsActive(providerId) && validPublicListingCreate(providerId);
+      allow update: if isAdmin()
+        ? ((!request.resource.data.diff(resource.data).affectedKeys().hasAny(["contactPhone"]) || request.resource.data.get("contactPhone", "") == "")
+          && (request.resource.data.visibility == "active"
+          ? validAdminListingRestore(providerId)
+          : validAdminListingHide(providerId)))
+        : (validProviderListingUpdate(providerId) || validMapSubscriptionProjectionUpdate(providerId));
+      allow delete: if false;
+    }
+
+    // Published contact numbers are isolated from guest-readable listing data.
+    match /providerContacts/{providerId} {
+      allow get: if (isDocumentOwner(providerId) && accountIsActive(providerId))
+        || (signedIn() && accountIsActive(providerId)
+          && exists(/databases/$(database)/documents/providerListings/$(providerId))
+          && get(/databases/$(database)/documents/providerListings/$(providerId)).data.visibility == "active");
+      allow list: if false;
+      allow create, update: if isDocumentOwner(providerId)
+        && accountIsActive(providerId)
+        && existsAfter(/databases/$(database)/documents/providerListings/$(providerId))
+        && getAfter(/databases/$(database)/documents/providerListings/$(providerId)).data.visibility == "active"
+        && request.resource.data.keys().hasOnly(["providerId", "phone"])
+        && request.resource.data.providerId == providerId
+        && request.resource.data.phone is string
+        && request.resource.data.phone.size() >= 7
+        && request.resource.data.phone.size() <= 30;
+      allow delete: if isDocumentOwner(providerId) && accountIsActive(providerId);
+    }
+
+    match /providerStatusHistory/{historyId} {
+      allow get, list: if isAdmin();
+      allow create: if validProviderStatusHistory(historyId);
+      allow update: if validAdminListingRestoreHistory(historyId);
+      allow delete: if false;
+    }
+
+    match /providerVerificationHistory/{historyId} {
+      allow get, list: if isAdmin();
+      allow create: if validProviderVerificationHistory();
+      allow update, delete: if false;
+    }
+
+    // Admin review queues use collection-group queries and return only pending submissions.
+    match /{path=**}/ownerProfile/{profileId} {
+      allow list: if isAdmin() && resource.data.verificationStatus == "PENDING";
+    }
+    match /{path=**}/providerProfile/{profileId} {
+      allow list: if isAdmin() && resource.data.verificationStatus == "PENDING";
+    }
+    match /{path=**}/towingCompanyProfile/{profileId} {
+      allow list: if isAdmin() && resource.data.verificationStatus == "PENDING";
+    }
+    match /{path=**}/shopVerification/{profileId} {
+      allow list: if isAdmin() && resource.data.verificationStatus == "PENDING";
+    }
+    match /{path=**}/homeGarageVerification/{profileId} {
+      allow list: if isAdmin() && resource.data.verificationStatus == "PENDING";
+    }
+
+    // Parking bookings are customer-controlled sessions. Capacity changes are
+    // only accepted alongside the app's Firestore transactions; providers
+    // never need to start or end a customer's parking session.
+    match /parkingBookings/{bookingId} {
+      // Stage 1 stops new sessions while existing sessions remain readable and completable.
+      allow create: if false;
+      allow get, list: if signedIn() && (resource.data.customerId == request.auth.uid || resource.data.providerId == request.auth.uid);
+      allow update: if signedIn() && resource.data.customerId == request.auth.uid
+        && ((resource.data.status == "reserved" && request.resource.data.status == "active"
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "parkingStartedAt", "updatedAt"])
+          && request.resource.data.parkingStartedAt == request.time && request.resource.data.updatedAt == request.time)
+          || (resource.data.status == "active" && request.resource.data.status == "completed"
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "parkingEndedAt", "updatedAt"])
+          && request.resource.data.parkingEndedAt == request.time && request.resource.data.updatedAt == request.time
+          && getAfter(/databases/$(database)/documents/parkingSlots/$(resource.data.slotId)).data.status == "available"));
+      allow delete: if false;
+    }
+
+    // A slot is the atomic capacity lock. Its state carries no public vehicle
+    // data, and only its reserving customer can release it.
+    match /parkingSlots/{slotId} {
+      allow get, list: if signedIn();
+      allow create: if isDocumentOwner(request.resource.data.providerId)
+        && accountIsActive(request.auth.uid)
+        && request.resource.data.keys().hasOnly(["providerId", "slotNumber", "status", "customerId", "bookingId"])
+        && request.resource.data.slotNumber is int && request.resource.data.slotNumber >= 1 && request.resource.data.slotNumber <= 500
+        && request.resource.data.status == "available" && request.resource.data.customerId == null && request.resource.data.bookingId == null
+        && get(/databases/$(database)/documents/providerListings/$(request.resource.data.providerId)).data.role == "homegarage";
+      allow update: if signedIn()
+        && (resource.data.status == "reserved" && resource.data.customerId == request.auth.uid
+          && request.resource.data.status == "available" && request.resource.data.customerId == null && request.resource.data.bookingId == null
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "customerId", "bookingId", "updatedAt"])
+          && request.resource.data.updatedAt == request.time);
+      allow delete: if false;
+    }
+
+    match /providerScheduleReservations/{reservationId} {
+      allow get: if isAdmin() || (signedIn() &&
+        ((!exists(/databases/$(database)/documents/providerScheduleReservations/$(reservationId))
+            && reservationId.matches("^.+_[0-9]+$"))
+          || resource.data.providerId == request.auth.uid
+          || get(/databases/$(database)/documents/bookings/$(resource.data.bookingId)).data.customerId == request.auth.uid));
+      allow list: if false;
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(["providerId", "bookingId", "scheduledAt", "createdAt"])
+        && request.resource.data.providerId == request.auth.uid
+        && request.resource.data.bookingId is string
+        && request.resource.data.scheduledAt is timestamp
+        && request.resource.data.createdAt == request.time
+        && reservationId == request.auth.uid + "_" + string(request.resource.data.scheduledAt.toMillis())
+        && getAfter(/databases/$(database)/documents/bookings/$(request.resource.data.bookingId)).data.providerId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/bookings/$(request.resource.data.bookingId)).data.timingMode == "scheduled"
+        && getAfter(/databases/$(database)/documents/bookings/$(request.resource.data.bookingId)).data.scheduledAt == request.resource.data.scheduledAt
+        && getAfter(/databases/$(database)/documents/bookings/$(request.resource.data.bookingId)).data.status == "accepted";
+      allow update: if false;
+      allow delete: if signedIn()
+        && resource.data.bookingId is string
+        && getAfter(/databases/$(database)/documents/bookings/$(resource.data.bookingId)).data.customerId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/bookings/$(resource.data.bookingId)).data.status == "cancelled";
+    }
+
+    match /bookings/{bookingId} {
+      function providerTransitionAllowed() {
+        return resource.data.bookingType == "shop-owner"
+          ? validShopBookingTransition(bookingId)
+          : resource.data.bookingType == "homegarage"
+            ? validHomeGarageBookingTransition(bookingId)
+            : resource.data.bookingType in ["onsite-mechanic", "towing-company"]
+              && validProviderBookingTransition(bookingId);
+      }
+
+      function completionNoteWriteIsValid() {
+        let noteChanged = request.resource.data.diff(resource.data).affectedKeys().hasAny(["completionNote"]);
+        return !noteChanged || (resource.data.status != "completed"
+          && request.resource.data.status == "completed"
+          && request.resource.data.completionNote is string
+          && request.resource.data.completionNote.size() <= 160);
+      }
+
+      function providerUpdateAllowed() {
+        return resource.data.providerId == request.auth.uid
+          && accountIsActive(request.auth.uid)
+          && ((request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                "mechanicLatitude", "mechanicLongitude", "mechanicLocationUpdatedAt"
+              ]) && validMechanicLocationUpdate())
+            || ((request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"])
+                || (resource.data.bookingType in ["onsite-mechanic", "towing-company"]
+                  && resource.data.status == "pending"
+                  && request.resource.data.status == "rejected"
+                  && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "declineReason", "riskEventType", "riskEventAt"])
+                  && optionalBookingReasonIsValid(request.resource.data, "declineReason"))
+                || (resource.data.bookingType in ["onsite-mechanic", "towing-company"]
+                  && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "finalPrice", "completedAt", "completionNote"]))
+                || (resource.data.bookingType == "homegarage"
+                  && resource.data.status == "pending"
+                  && request.resource.data.status == "rejected"
+                  && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "declineReason", "riskEventType", "riskEventAt"])
+                  && optionalBookingReasonIsValid(request.resource.data, "declineReason"))
+                || (resource.data.bookingType == "shop-owner"
+                  && resource.data.status == "pending"
+                  && request.resource.data.status == "rejected"
+                  && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "declineReason", "riskEventType", "riskEventAt"])
+                  && optionalBookingReasonIsValid(request.resource.data, "declineReason"))
+                || (resource.data.bookingType in ["shop-owner", "homegarage"]
+                  && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "finalPrice", "completedAt", "completionNote"])))
+              && request.resource.data.updatedAt == request.time
+              && providerTransitionAllowed()
+              && completionNoteWriteIsValid()));
+      }
+
+      function customerCancellationAllowed() {
+        return resource.data.customerId == request.auth.uid
+          && resource.data.bookingType in ["onsite-mechanic", "towing-company", "homegarage", "shop-owner"]
+          && resource.data.status in ["pending", "accepted"]
+          && request.resource.data.status == "cancelled"
+          && optionalRiskEventIsValid("owner_cancel_after_acceptance", "accepted")
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt", "cancellationReason", "riskEventType", "riskEventAt"])
+          && optionalBookingReasonIsValid(request.resource.data, "cancellationReason")
+          && request.resource.data.updatedAt == request.time
+          && reservationReleasedFor(resource.data);
+      }
+
+      allow get, list: if isAdmin();
+      allow create: if accountIsActive(request.auth.uid)
+        && accountIsActive(request.resource.data.providerId)
+        && (request.resource.data.bookingType == "homegarage"
+        ? (validHomeGarageBooking() && validHomeGarageBookingLock(bookingId))
+        : request.resource.data.bookingType == "towing-company"
+          ? (validBookingBase() && validTowingBookingProvider())
+          : (validBookingBase()
+            && ((validShopBooking() && validShopBookingLock(bookingId))
+              || (validBookingProvider() && validMechanicBooking()))));
+      allow get, list: if signedIn()
+        && (resource.data.customerId == request.auth.uid
+          || resource.data.providerId == request.auth.uid);
+      allow update: if signedIn() && (providerUpdateAllowed() || customerCancellationAllowed());
+      allow delete: if false;
+    }
+
+    match /providerReviews/{reviewId} {
+      allow get, list: if signedIn();
+      allow create: if validProviderReview(reviewId) || validParkingProviderReview(reviewId);
+      allow update, delete: if false;
+    }
+
+    // Staff requests record manual review only; they never grant an Auth admin claim.
+    // Complaint reports are private to their reporter and admins. Each
+    // booking/party pair has one deterministic ID; report writes never touch bookings.
+    match /complaints/{reportId} {
+      function reportBooking() {
+        return get(/databases/$(database)/documents/bookings/$(request.resource.data.bookingId)).data;
+      }
+      function validComplaintCreate() {
+        let data = request.resource.data;
+        let booking = reportBooking();
+        let ownerReport = data.reporterType == "Vehicle Owner" && booking.customerId == request.auth.uid
+          && data.reportedUserId == booking.providerId;
+        let providerReport = data.reporterType == "Provider" && booking.providerId == request.auth.uid
+          && data.reportedUserId == booking.customerId;
+        let active = booking.status in ["accepted", "en_route", "arrived", "in_progress", "vehicle_arrived", "diagnosing", "repairing"];
+        let recentCompletion = booking.status == "completed" && booking.completedAt is timestamp
+          && booking.completedAt <= request.time
+          && booking.completedAt >= request.time - duration.value(7, "d");
+        return signedIn()
+          && data.keys().hasOnly(["bookingId", "bookingType", "bookingStatusAtSubmission", "bookingReference", "reporterId", "reporterName", "reporterType", "reportedUserId", "reportedUserName", "category", "explanation", "status", "createdAt", "updatedAt"])
+          && data.bookingId is string && data.bookingId.size() > 0
+          && reportId == data.bookingId + "_" + request.auth.uid
+          && booking.bookingType == data.bookingType
+          && booking.bookingType in ["onsite-mechanic", "towing-company", "shop-owner", "homegarage"]
+
+          && data.bookingReference == data.bookingId
+          && data.bookingStatusAtSubmission == booking.status
+          && (active || recentCompletion)
+          && (ownerReport || providerReport)
+          && data.reporterId == request.auth.uid
+          && data.reporterName is string && data.reporterName.size() > 0 && data.reporterName.size() <= 120
+          && data.reportedUserName is string && data.reportedUserName.size() > 0 && data.reportedUserName.size() <= 120
+          && data.category in ["Behavior or safety concern", "Service quality", "Price or payment dispute", "Property or vehicle damage", "No-show or delay", "Other"]
+          && data.explanation is string && data.explanation.matches("(?s).*\\S.*") && data.explanation.size() >= 10 && data.explanation.size() <= 2000
+          && data.status == "Pending"
+          && data.createdAt == request.time && data.updatedAt == request.time;
+      }
+      allow get: if isAdmin() || (signedIn() && resource.data.reporterId == request.auth.uid);
+      allow list: if isAdmin();
+      allow create: if validComplaintCreate();
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "adminNote", "reviewedAt", "updatedAt"])
+        && request.resource.data.status in ["Pending", "Under Review", "Resolved", "Dismissed"]
+        && request.resource.data.adminNote is string
+        && ((request.resource.data.status in ["Resolved", "Dismissed"] && request.resource.data.adminNote.matches("(?s).*\\S.*"))
+          || (request.resource.data.status in ["Pending", "Under Review"] && request.resource.data.adminNote.size() <= 2000))
+        && request.resource.data.adminNote.size() <= 2000
+        && request.resource.data.reviewedAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+
+    match /adminStaffRequests/{requestId} {
+      allow get, list: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(["uid", "email", "displayName", "status", "requestedAt"])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() <= 120
+        && request.resource.data.status == "PENDING"
+        && request.resource.data.requestedAt == request.time;
+      allow update: if isAdmin()
+        && resource.data.status == "PENDING"
+        && resource.data.uid != request.auth.uid
+        && request.resource.data.keys().hasOnly(["uid", "email", "displayName", "status", "requestedAt", "reviewedBy", "reviewedAt"])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "reviewedBy", "reviewedAt"])
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.displayName == resource.data.displayName
+        && request.resource.data.requestedAt == resource.data.requestedAt
+        && request.resource.data.status in ["MANUAL_GRANT_RECORDED", "REJECTED"]
+        && request.resource.data.reviewedBy == request.auth.uid
+        && request.resource.data.reviewedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /bookings/{bookingId}/messages/{messageId} {
+      function chatBooking() {
+        return get(
+          /databases/$(database)/documents/bookings/$(bookingId)
+        ).data;
+      }
+
+      function chatParticipant(b) {
+        return b.bookingType in [
+            "onsite-mechanic", "towing-company",
+            "shop-owner", "homegarage"
+          ]
+          && (b.customerId == request.auth.uid
+            || b.providerId == request.auth.uid);
+      }
+
+      function chatIsOpen(b) {
+        return (
+            b.bookingType in ["onsite-mechanic", "towing-company"]
+            && b.status in [
+              "accepted", "en_route", "arrived", "in_progress"
+            ]
+          ) || (
+            b.bookingType == "shop-owner"
+            && b.status in [
+              "accepted", "vehicle_arrived", "diagnosing", "repairing"
+            ]
+          ) || (
+            b.bookingType == "homegarage"
+            && b.status in [
+              "accepted", "vehicle_arrived", "diagnosing",
+              "repairing", "in_progress"
+            ]
+          );
+      }
+
+      function canReadChat() {
+        let b = chatBooking();
+        return chatParticipant(b)
+          && (chatIsOpen(b)
+            || b.status in ["completed", "cancelled", "rejected"]);
+      }
+
+      function canCreateMessage() {
+        let b = chatBooking();
+        let m = request.resource.data;
+        return chatParticipant(b)
+          && chatIsOpen(b)
+          && accountIsActive(request.auth.uid)
+          && m.keys().hasAll(["senderId", "text", "createdAt"])
+          && m.keys().hasOnly(["senderId", "text", "createdAt"])
+          && m.senderId == request.auth.uid
+          && m.text is string
+          && m.text.size() >= 1
+          && m.text.size() <= 1000
+          && m.text.matches("(?s).*\\S.*")
+          && m.createdAt == request.time;
+      }
+
+      allow get: if signedIn() && canReadChat();
+
+      allow list: if signedIn()
+        && request.query.limit != null
+        && request.query.limit <= 50
+        && canReadChat();
+
+      allow create: if signedIn() && canCreateMessage();
+      allow update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

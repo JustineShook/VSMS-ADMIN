@@ -1,0 +1,81 @@
+diff --git a/deployed.rules b/firestore.rules
+index ece219d..2e3e8cd 100644
+--- a/deployed.rules
++++ b/firestore.rules
+@@ -2498,6 +2498,76 @@ service cloud.firestore {
+       allow delete: if false;
+     }
+ 
++    match /bookings/{bookingId}/messages/{messageId} {
++      function chatBooking() {
++        return get(
++          /databases/$(database)/documents/bookings/$(bookingId)
++        ).data;
++      }
++
++      function chatParticipant(b) {
++        return b.bookingType in [
++            "onsite-mechanic", "towing-company",
++            "shop-owner", "homegarage"
++          ]
++          && (b.customerId == request.auth.uid
++            || b.providerId == request.auth.uid);
++      }
++
++      function chatIsOpen(b) {
++        return (
++            b.bookingType in ["onsite-mechanic", "towing-company"]
++            && b.status in [
++              "accepted", "en_route", "arrived", "in_progress"
++            ]
++          ) || (
++            b.bookingType == "shop-owner"
++            && b.status in [
++              "accepted", "vehicle_arrived", "diagnosing", "repairing"
++            ]
++          ) || (
++            b.bookingType == "homegarage"
++            && b.status in [
++              "accepted", "vehicle_arrived", "diagnosing",
++              "repairing", "in_progress"
++            ]
++          );
++      }
++
++      function canReadChat() {
++        let b = chatBooking();
++        return chatParticipant(b)
++          && (chatIsOpen(b)
++            || b.status in ["completed", "cancelled", "rejected"]);
++      }
++
++      function canCreateMessage() {
++        let b = chatBooking();
++        let m = request.resource.data;
++        return chatParticipant(b)
++          && chatIsOpen(b)
++          && accountIsActive(request.auth.uid)
++          && m.keys().hasAll(["senderId", "text", "createdAt"])
++          && m.keys().hasOnly(["senderId", "text", "createdAt"])
++          && m.senderId == request.auth.uid
++          && m.text is string
++          && m.text.size() >= 1
++          && m.text.size() <= 1000
++          && m.text.matches("(?s).*\\S.*")
++          && m.createdAt == request.time;
++      }
++
++      allow get: if signedIn() && canReadChat();
++
++      allow list: if signedIn()
++        && request.query.limit != null
++        && request.query.limit <= 50
++        && canReadChat();
++
++      allow create: if signedIn() && canCreateMessage();
++      allow update, delete: if false;
++    }
++
+     match /{document=**} {
+       allow read, write: if false;
+     }
