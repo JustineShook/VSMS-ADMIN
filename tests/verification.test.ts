@@ -41,6 +41,13 @@ test('legacy shops are honest unverified candidates, and decided shops leave que
   assert.equal(applicationFrom('providers/s', { ...data, verified: true }), null);
   assert.equal(approvalProblem({ ...candidate, data: { ...data, businessName: 'Real Shop', phone: '123', address: 'Address', latitude: 14, longitude: 121 } }), null);
 });
+test('shop verification accepts valid submitted business details and rejects an invalid location', () => {
+  const data = { uid: 's', role: 'shop-owner', verificationStatus: 'PENDING', business: { name: 'Real Shop', phone: '123', address: 'Address', latitude: 14, longitude: 121 } };
+  const application = applicationFrom('users/s/shopVerification/profile', data)!;
+  assert.equal(application.name, 'Real Shop');
+  assert.equal(approvalProblem(application), null);
+  assert.ok(approvalProblem({ ...application, data: { ...data, business: { ...data.business, latitude: 0, longitude: 0 } } }));
+});
 test('document links accept existing hosts and reject executable or deceptive URLs', () => {
   assert.ok(documentUrl('https://res.cloudinary.com/example/image/upload/cert.png'));
   assert.ok(documentUrl('https://firebasestorage.googleapis.com/v0/b/example/o/file?alt=media&token=test'));

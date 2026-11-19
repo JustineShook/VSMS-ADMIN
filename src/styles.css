@@ -45,3 +45,19 @@
 html:has(.admin-drawer[open]) { overflow: hidden; }
 
 html:has(.admin-shell) { scroll-padding-top: 6rem; }
+
+html:has(.verification-dialog[open]) { overflow: hidden; }
+.verification-dialog { scrollbar-gutter: stable; }
+.verification-dialog button:disabled { opacity: .5; cursor: not-allowed; }
+
+html:has(.provider-profile-dialog[open]) { overflow: hidden; }
+.provider-profile-dialog { scrollbar-gutter: stable; }
+.provider-overview > div { min-width: 0; border: 1px solid #e2e8f0; border-radius: .75rem; background: white; padding: 1rem; }
+
+html:has(.action-review-dialog[open]) { overflow: hidden; }
+.action-review-dialog { scrollbar-gutter: stable; }
+.action-review-dialog button:disabled { opacity: .5; cursor: not-allowed; }
+
+html:has(.complaint-dialog[open]) { overflow: hidden; }
+.complaint-dialog { scrollbar-gutter: stable; }
+.complaint-dialog button:disabled { opacity: .5; cursor: not-allowed; }

@@ -86,6 +86,13 @@ export async function reviewApplication(application: Application, decision: 'VER
       rejectionReason: decision === 'REJECTED' ? rejectionReason : '',
       lastStatusNotificationId: historyRef.id,
       verified: decision === 'VERIFIED',
+      ...(decision === 'VERIFIED' ? {
+        businessName: (current.data.business as Record<string, unknown>).name,
+        phone: (current.data.business as Record<string, unknown>).phone,
+        address: (current.data.business as Record<string, unknown>).address,
+        latitude: (current.data.business as Record<string, unknown>).latitude,
+        longitude: (current.data.business as Record<string, unknown>).longitude,
+      } : {}),
     });
     transaction.set(historyRef, {
       providerId: application.uid,

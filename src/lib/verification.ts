@@ -40,7 +40,7 @@ export function applicationFrom(path: string, data: ProfileData): Application | 
   const legacy = legacyShopPath && data.verificationStatus === undefined;
   if (legacyShopPath && data.verified !== false) return null;
   if (data.verificationStatus !== 'PENDING' && !legacy) return null;
-  const name = role === 'shop-owner' || role === 'homegarage' ? data.businessName ?? field(data, 'personal.fullName') ?? data.name ?? data.displayName
+  const name = role === 'shop-owner' || role === 'homegarage' ? data.businessName ?? field(data, 'business.name') ?? field(data, 'personal.fullName') ?? data.name ?? data.displayName
     : role === 'towing-company' ? field(data, 'company.companyName')
       : role === 'owner' ? field(data, 'personal.fullName') ?? data.fullName ?? data.name ?? data.displayName
         : field(data, 'personal.fullName');
@@ -64,10 +64,13 @@ export function documentUrl(value: unknown): string | null {
 }
 export function approvalProblem(application: Application): string | null {
   if (application.role !== 'shop-owner') return null;
-  const data = application.data;
-  if (!['businessName', 'phone', 'address'].every(key => typeof data[key] === 'string' && (data[key] as string).trim())) return 'The shop must complete its business name, phone, and address first.';
-  if (data.businessName === 'Unnamed Auto Shop') return 'The shop must replace its registration placeholder name first.';
-  const { latitude, longitude } = data;
+  const data = application.path.includes('/shopVerification/') ? field(application.data, 'business') : application.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return 'The shop must complete its business details first.';
+  const business = data as ProfileData;
+  const businessName = application.path.includes('/shopVerification/') ? business.name : business.businessName;
+  if (typeof businessName !== 'string' || !businessName.trim() || !['phone', 'address'].every(key => typeof business[key] === 'string' && (business[key] as string).trim())) return 'The shop must complete its business name, phone, and address first.';
+  if (businessName === 'Unnamed Auto Shop') return 'The shop must replace its registration placeholder name first.';
+  const { latitude, longitude } = business;
   if (typeof latitude !== 'number' || typeof longitude !== 'number' || !Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || (latitude === 0 && longitude === 0)) return 'The shop must save a valid location in its mobile profile first.';
   return null;
 }
